@@ -32,8 +32,8 @@
  *
  * Disclosure: This script connects to a private advisor server at
  * market-edge.tailf7c1a7.ts.net over HTTPS to fetch stock signals. It sends
- * your Torn ID, Torn name and script version (ID/name auto-grabbed
- * via your API key from api.torn.com, for trial/subscription tracking). This is the single
+ * only your Torn ID and script version (ID auto-grabbed via your
+ * API key from api.torn.com, for trial/subscription tracking). This is the single
  * Market Edge script for everyone, including its author. Your Torn
  * API key is sent only to
  * api.torn.com. Your holdings, cash and trades never leave your
@@ -232,10 +232,10 @@
       const prof = res.json && (res.json.profile || res.json);
       if (prof && prof.id) {
         await gmSet(K.uid, String(prof.id));
-        return { id: Number(prof.id), name: prof.name || null };
+        return { id: Number(prof.id) };
       }
     } catch (e) { /* fall back to cached id */ }
-    return cached ? { id: cached, name: null } : null;
+    return cached ? { id: cached } : null;
   }
   async function getSession(forceNew) {
     if (!forceNew) {
@@ -250,7 +250,7 @@
     if (!who) { const e = new Error('api_key_needed'); e.status = 400; throw e; }
     const res = await xhr('POST', SERVER + '/v1/session', {
       headers: { 'Content-Type': 'application/json' },
-      data: JSON.stringify({ torn_user_id: who.id, torn_name: who.name, client_version: VERSION }),
+      data: JSON.stringify({ torn_user_id: who.id, client_version: VERSION }),
     });
     if (res.json && res.json.subscription) {
       state.subscription = res.json.subscription;
