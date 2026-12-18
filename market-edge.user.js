@@ -1,0 +1,1331 @@
+// ==UserScript==
+// @name         Market Edge
+// @namespace    https://www.torn.com/profiles.php?XID=2733604
+// @author       Bad-R [2733604]
+// @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
+// @license      Proprietary — all rights reserved; no redistribution without permission
+// @version      1.0.1
+// @updateURL    https://raw.githubusercontent.com/ahmedbadr1985/market-edge/main/market-edge.user.js
+// @downloadURL  https://raw.githubusercontent.com/ahmedbadr1985/market-edge/main/market-edge.user.js
+// @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
+// @match        https://www.torn.com/page.php?sid=stocks*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        GM.xmlHttpRequest
+// @grant        GM.getValue
+// @grant        GM.setValue
+// @grant        GM.registerMenuCommand
+// @connect      api.torn.com
+// @connect      market-edge.tailf7c1a7.ts.net
+// @run-at       document-idle
+// ==/UserScript==
+/*
+ * Market Edge 1.0.1 — by Bad-R [2733604].
+ * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
+ * no redistribution, resale or reverse-engineering of the service
+ * without permission. Closed-beta build, subscription phase.
+ * No free tier: 7-day trial on first use per Torn ID, then paid
+ * (launch: 1 Xanax = 30 days; normal 1 Xanax = 15 days). Expired =
+ * locked panel with payment instructions only.
+ *
+ * Disclosure: This script connects to a private advisor server at
+ * market-edge.tailf7c1a7.ts.net over HTTPS to fetch stock signals. It sends
+ * only your Torn user ID (auto-grabbed via your API key from
+ * api.torn.com, for trial/subscription tracking). This is the single
+ * Market Edge script for everyone, including its author. Your Torn
+ * API key is sent only to
+ * api.torn.com. Your holdings, cash and trades never leave your
+ * browser; holdings are read locally via the Torn API and matched
+ * against the signals on this device only.
+ * Local cache: the last server payload, your session token, your
+ * skipped/muted stock list and your Torn API key are stored in
+ * Tampermonkey GM
+ * storage on this browser. A background timer refreshes the signals
+ * every 60 seconds while the tab is visible, and pauses while the
+ * tab is hidden.
+ * Signals are advice, not automated actions; the script never buys or
+ * sells for you and performs no automated trades.
+ *
+ * The client contains no signal logic of its own: every signal,
+ * buy@/sell@ price, percentile, ROI figure and block row shown here
+ * comes from the server payload. The only local arithmetic is
+ * personalization: how many benefit blocks your own shares cover,
+ * how many shares remain to complete a partly-owned next block, and
+ * the cost of those remaining shares, plus lot-level cost/P&L from
+ * your own transaction lots (also local). P&L and remaining-block
+ * cost use the live Torn API price (v2/torn/stocks, cached 60s);
+ * if that fetch fails they fall back to the server payload price,
+ * labelled stale in the panel header.
+ */
+(function () {
+  'use strict';
+
+  // ---------- GM compat ----------
+  const gmGet = (typeof GM !== 'undefined' && GM.getValue) ? GM.getValue.bind(GM)
+    : (typeof GM_getValue === 'function') ? (k, d) => Promise.resolve(GM_getValue(k, d))
+    : (k, d) => Promise.resolve(d);
+  const gmSet = (typeof GM !== 'undefined' && GM.setValue) ? GM.setValue.bind(GM)
+    : (typeof GM_setValue === 'function') ? (k, v) => Promise.resolve(GM_setValue(k, v))
+    : () => Promise.resolve();
+  const gmXhr = (typeof GM !== 'undefined' && GM.xmlHttpRequest) ? GM.xmlHttpRequest.bind(GM)
+    : (typeof GM_xmlhttpRequest === 'function') ? GM_xmlhttpRequest : null;
+  const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
+    : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
+
+  const VERSION = '1.0.1';
+  const SERVER = 'https://market-edge.tailf7c1a7.ts.net';
+  const REFRESH_MS = 60_000; // advisor refresh at most once a minute
+  const LIVE_PRICE_TTL_MS = 60_000; // live Torn prices cached 60s
+  const TORN_API_MIN_GAP_MS = 1_000; // pace Torn API calls (>=1s apart)
+  const K = {
+    version: 'tsa_srv_client_version',
+    apiKey: 'tsa_srv_api_key',
+    apiSkipped: 'tsa_srv_api_skipped',
+    session: 'tsa_srv_session',
+    payload: 'tsa_srv_payload',
+    etag: 'tsa_srv_etag',
+    tab: 'tsa_srv_tab',
+    sort: 'tsa_srv_sort',
+    ignored: 'tsa_srv_ignored_stocks',
+    uid: 'tsa_srv_torn_id',
+    subscription: 'tsa_srv_subscription',
+  };
+
+  // ---------- state ----------
+  const state = {
+    payload: null,          // last server payload (cached or fresh)
+    holdings: {},           // acronym -> { shares, lots:[{shares,price,timestamp}] } ; local only
+    livePrices: {},         // acronym -> live Torn API price ; local only
+    livePricesAt: 0,        // epoch ms of last successful live price fetch
+    livePriceError: false,  // last live fetch failed: P&L uses stale server price
+    tab: 'long',            // long | swing | day | next | all
+    ignored: new Set(),     // acronyms skipped/muted locally (GM-persisted)
+    sort: 'signal',         // signal | roi
+    query: '',
+    banner: null,           // { kind: 'info'|'warn'|'error', text, action? }
+    greyed: false,          // auth failure: keep last payload visible, greyed
+    setup: null,            // 'api' | 'settings' | null
+    loading: false,
+    lastAttemptAt: 0,
+    lastManualAt: 0,
+    refreshing: false,
+    backoffUntil: 0,
+    backoffKind: null,      // 'rate' | 'superseded' | 'auth' | 'failure'
+    consecutiveFailures: 0, // drives exponential backoff; reset on success
+    supersededStreak: 0,    // consecutive refreshes hit by session_superseded
+    subscription: null,     // {status:trial|active|expired, expires_at, days_per_xanax, payee}
+    locked: false,          // expired: payment instructions only, no signals
+  };
+  let panel = null;
+  let bodyEl = null;
+
+  // ---------- small utils ----------
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const num = v => (v == null || v === '' || !isFinite(Number(v))) ? null : Number(v);
+  const fmtPrice = v => { const n = num(v); return n == null ? '—' : n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); };
+  const fmtShares = v => {
+    const n = num(v); if (n == null) return '—';
+    if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(n % 1e6 === 0 ? 0 : 2).replace(/\.?0+$/, '') + 'm';
+    if (Math.abs(n) >= 1e3) return (n / 1e3).toFixed(n % 1e3 === 0 ? 0 : 1).replace(/\.0$/, '') + 'k';
+    return String(Math.round(n));
+  };
+  const fmtInt = v => { const n = num(v); return n == null ? '—' : Math.round(n).toLocaleString('en-US'); };
+  const fmtMoney = v => {
+    const n = num(v); if (n == null) return '—';
+    if (Math.abs(n) >= 1e9) return '$' + (n / 1e9).toFixed(2) + 'B';
+    if (Math.abs(n) >= 1e6) return '$' + (n / 1e6).toFixed(1) + 'M';
+    if (Math.abs(n) >= 1e3) return '$' + (n / 1e3).toFixed(1) + 'k';
+    return '$' + Math.round(n);
+  };
+  const fmtRoi = v => { const n = num(v); return n == null ? '—' : n.toFixed(1) + '%'; };
+  const fmtTime = iso => {
+    const d = iso ? new Date(iso) : null;
+    return (d && isFinite(d)) ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—';
+  };
+  const fmtDateTime = iso => {
+    const d = iso ? new Date(iso) : null;
+    return (d && isFinite(d))
+      ? d.toLocaleDateString([], { day: 'numeric', month: 'short' }) + ' ' +
+        d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : null;
+  };
+  const parseStored = (raw, fallback) => {
+    if (raw == null || raw === '') return fallback;
+    if (typeof raw === 'object') return raw;
+    try { return JSON.parse(raw); } catch (e) { return fallback; }
+  };
+
+  // ---------- HTTP (GM_xmlhttpRequest only) ----------
+  function xhr(method, url, opts) {
+    opts = opts || {};
+    return new Promise((resolve, reject) => {
+      if (!gmXhr) { reject(new Error('GM_xmlhttpRequest unavailable in this userscript manager')); return; }
+      gmXhr({
+        method, url, timeout: 20000,
+        headers: opts.headers || {},
+        data: opts.data,
+        onload: r => {
+          let json = null;
+          try { json = JSON.parse(r.responseText); } catch (e) { /* non-JSON body */ }
+          resolve({ status: r.status, headers: r.responseHeaders || '', json, text: r.responseText || '' });
+        },
+        onerror: () => reject(new Error('network error')),
+        ontimeout: () => reject(new Error('timeout')),
+      });
+    });
+  }
+  function headerValue(rawHeaders, name) {
+    const m = new RegExp('^' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ':\\s*(.+)$', 'im').exec(rawHeaders || '');
+    return m ? m[1].trim() : null;
+  }
+  function retryAfterMs(res) {
+    const v = headerValue(res.headers, 'Retry-After');
+    if (!v) return 5 * 60_000;
+    const secs = Number(v);
+    if (isFinite(secs)) return Math.max(1, secs) * 1000;
+    const when = Date.parse(v);
+    return isFinite(when) ? Math.max(1000, when - Date.now()) : 5 * 60_000;
+  }
+  function serverErrorCode(res) {
+    const j = res.json || {};
+    return String(j.error || j.code || j.message || ('HTTP ' + res.status));
+  }
+  const isSupersededCode = code => /session_superseded/i.test(String(code || ''));
+  const isSupersededRes = res => !!res && res.status === 401 && isSupersededCode(serverErrorCode(res));
+  const isSupersededError = e => !!e && e.status === 401 &&
+    (isSupersededCode(e.message) || isSupersededRes(e.res));
+
+  // Exponential backoff on consecutive failures: 60s -> 120s -> 240s
+  // -> ... capped at 15 minutes. A server Retry-After (passed as
+  // minDelayMs) is honoured: the wait is never shorter than it asks.
+  // Reset on the next success (noteSuccess) or a manual key change.
+  function noteFailure(kind, minDelayMs) {
+    state.consecutiveFailures++;
+    const expMs = Math.min(15 * 60_000, 60_000 * Math.pow(2, state.consecutiveFailures - 1));
+    const delayMs = Math.max(expMs, minDelayMs || 0);
+    state.backoffUntil = Date.now() + delayMs;
+    state.backoffKind = kind;
+    return delayMs;
+  }
+  function noteSuccess() {
+    state.consecutiveFailures = 0;
+    state.backoffUntil = 0;
+    state.backoffKind = null;
+  }
+  function resetRetryState() {
+    noteSuccess();
+    state.supersededStreak = 0;
+  }
+  async function clearSession() { await gmSet(K.session, ''); }
+
+  // ---------- session / advisor ----------
+  async function grabTornId() {
+    const cached = Number(await gmGet(K.uid, 0)) || null;
+    const apiKey = String(await gmGet(K.apiKey, '') || '').trim();
+    if (!apiKey) return cached;
+    try {
+      const res = await tornXhr('https://api.torn.com/v2/user/profile?key=' + encodeURIComponent(apiKey));
+      const prof = res.json && (res.json.profile || res.json);
+      if (prof && prof.id) {
+        await gmSet(K.uid, String(prof.id));
+        return { id: Number(prof.id), name: prof.name || null };
+      }
+    } catch (e) { /* fall back to cached id */ }
+    return cached ? { id: cached, name: null } : null;
+  }
+  async function getSession(forceNew) {
+    if (!forceNew) {
+      const cached = parseStored(await gmGet(K.session, null), null);
+      if (cached && cached.token && cached.expires_at &&
+          Date.parse(cached.expires_at) - Date.now() > 60_000) {
+        if (cached.subscription) state.subscription = cached.subscription;
+        return cached;
+      }
+    }
+    const who = await grabTornId();
+    if (!who) { const e = new Error('api_key_needed'); e.status = 400; throw e; }
+    const res = await xhr('POST', SERVER + '/v1/session', {
+      headers: { 'Content-Type': 'application/json' },
+      data: JSON.stringify({ torn_user_id: who.id, torn_name: who.name, client_version: VERSION }),
+    });
+    if (res.json && res.json.subscription) {
+      state.subscription = res.json.subscription;
+      await gmSet(K.subscription, JSON.stringify(state.subscription));
+      state.locked = !state.subscription.active;
+    }
+    if (res.status === 200 && res.json && res.json.token) {
+      const session = {
+        token: res.json.token,
+        tier: res.json.tier || null,
+        expires_at: res.json.expires_at || null,
+        features: Array.isArray(res.json.features) ? res.json.features : [],
+        subscription: res.json.subscription || null,
+      };
+      await gmSet(K.session, JSON.stringify(session));
+      return session;
+    }
+    const err = new Error(serverErrorCode(res));
+    err.status = res.status; err.res = res;
+    throw err;
+  }
+
+  function authBanner(status, code) {
+    if (isSupersededCode(code)) return 'Another session is active — this session was superseded. Close Market Edge in other tabs/devices, then refresh.';
+    if (/expired/i.test(code)) return 'Subscription expired (' + code + '). Extend it, then refresh.';
+    if (status === 401) return 'Session not recognised (' + code + '). Check your Torn API key and try again.';
+    return 'Access denied (' + code + ').';
+  }
+
+  async function refresh(force) {
+    const now = Date.now();
+    if (state.loading) return;
+    if (document.hidden && !force) return; // polling pauses while the tab is hidden
+    if (now < state.backoffUntil && !force) {
+      // A manual refresh may override failure/auth backoff, but never a
+      // server Retry-After ('rate') wait.
+      const when = fmtTime(new Date(state.backoffUntil).toISOString());
+      state.banner = { kind: 'warn', text: state.backoffKind === 'rate'
+        ? 'Rate limited — retry after ' + when + '.'
+        : state.backoffKind === 'superseded'
+          ? 'Another session is active — this session was superseded. Close the advisor in other tabs/devices; retry after ' + when + '.'
+          : 'Advisor server unreachable — retrying after ' + when + ' (backoff).' };
+      render(); return;
+    }
+    if (!force && state.lastAttemptAt && now - state.lastAttemptAt < REFRESH_MS) return;
+    // Manual refresh always forces a fresh session+advisor+holdings+
+    // live-price fetch, bypassing the 60s background throttle and the
+    // ETag cache. Only a 5s double-click guard applies; a server 429
+    // is surfaced with its Retry-After instead of silently blocking.
+    if (force && state.lastManualAt && now - state.lastManualAt < 5_000) {
+      state.banner = { kind: 'info', text: 'Refresh just ran — wait a few seconds.' };
+      render(); return;
+    }
+    if (force) { state.lastManualAt = now; state.backoffUntil = 0; state.backoffKind = null; }
+    if (!String(await gmGet(K.apiKey, '') || '').trim() &&
+        !Number(await gmGet(K.uid, 0))) { state.setup = 'api'; render(); return; }
+
+    state.loading = true;
+    state.refreshing = !!force;
+    if (force) { state.banner = { kind: 'info', text: 'Refreshing…' }; render(); }
+    state.lastAttemptAt = now;
+    // session_superseded: clear the token and re-session ONCE per
+    // refresh; if it happens again, banner instead of ping-ponging
+    // sessions with the other client.
+    let supersededSeen = false;
+    let reSessionUsed = false;
+    const sessionWithRetry = async forceNew => {
+      try {
+        return await getSession(forceNew);
+      } catch (e) {
+        if (!isSupersededError(e)) throw e;
+        supersededSeen = true;
+        await clearSession();
+        if (reSessionUsed) throw e;
+        reSessionUsed = true;
+        return await getSession(true);
+      }
+    };
+    try {
+      let session = await sessionWithRetry(!!force);
+      const etag = force ? '' : await gmGet(K.etag, ''); // manual refresh bypasses ETag/304
+      const headers = { Authorization: 'Bearer ' + session.token };
+      if (etag) headers['If-None-Match'] = etag;
+      let res = await xhr('GET', SERVER + '/v1/advisor', { headers });
+
+      if (res.status === 401 && !reSessionUsed) { // token invalid/superseded: one fresh session, one retry
+        if (isSupersededRes(res)) { supersededSeen = true; await clearSession(); }
+        reSessionUsed = true;
+        session = await sessionWithRetry(true);
+        res = await xhr('GET', SERVER + '/v1/advisor', {
+          headers: Object.assign({}, headers, { Authorization: 'Bearer ' + session.token }),
+        });
+      } else if (isSupersededRes(res)) {
+        supersededSeen = true;
+        await clearSession();
+      }
+
+      if (res.status === 200 && res.json && Array.isArray(res.json.stocks)) {
+        state.payload = res.json;
+        state.greyed = false;
+        noteSuccess();
+        if (supersededSeen) {
+          state.supersededStreak++;
+          state.banner = state.supersededStreak >= 2
+            ? { kind: 'warn', text: 'Another session appears active — this session keeps being superseded. Close the advisor in other tabs/devices so the sessions stop replacing each other.' }
+            : null;
+        } else {
+          state.supersededStreak = 0;
+          state.banner = force ? { kind: 'info', text: 'Refreshed — signals from ' + fmtTime(res.json.generated_at) + ' (server updates every 15 min).' } : null;
+        }
+        await gmSet(K.payload, JSON.stringify(res.json));
+        const newEtag = headerValue(res.headers, 'ETag');
+        if (newEtag) await gmSet(K.etag, newEtag);
+      } else if (res.status === 304) {
+        state.greyed = false;
+        noteSuccess();
+        if (supersededSeen) {
+          state.supersededStreak++;
+          if (state.supersededStreak >= 2) {
+            state.banner = { kind: 'warn', text: 'Another session appears active — this session keeps being superseded. Close the advisor in other tabs/devices so the sessions stop replacing each other.' };
+          } else if (state.banner && state.banner.kind !== 'warn') state.banner = null;
+        } else {
+          state.supersededStreak = 0;
+          state.banner = force ? { kind: 'info', text: 'Refreshed — server signals unchanged (generated ' + fmtTime(state.payload && state.payload.generated_at) + ', updates every 15 min).' }
+            : (state.banner && state.banner.kind !== 'warn' ? null : state.banner);
+        }
+      } else if (res.status === 403 && /subscription_expired/.test(serverErrorCode(res))) {
+        await clearSession();
+        if (res.json && res.json.subscription) state.subscription = res.json.subscription;
+        state.locked = true; state.greyed = false; state.banner = null;
+        noteFailure('auth');
+      } else if (res.status === 401 || res.status === 403) {
+        await clearSession();
+        state.greyed = !!state.payload;
+        const superseded = isSupersededRes(res);
+        noteFailure(superseded ? 'superseded' : 'auth');
+        state.banner = {
+          kind: 'error', action: superseded ? 'refresh' : 'api',
+          text: authBanner(res.status, serverErrorCode(res)) +
+            (state.payload ? ' Showing last data from ' + fmtTime(state.payload.generated_at) + '.' : ''),
+        };
+      } else if (res.status === 429) {
+        noteFailure('rate', retryAfterMs(res));
+        state.banner = { kind: 'warn', text: 'Rate limited by the advisor server — retry after ' + fmtTime(new Date(state.backoffUntil).toISOString()) + '.' };
+      } else {
+        throw new Error(serverErrorCode(res));
+      }
+      render();
+      await refreshHoldings(!!force);
+    } catch (e) {
+      if (isSupersededError(e)) {
+        await clearSession();
+        state.greyed = !!state.payload;
+        noteFailure('superseded');
+        state.banner = {
+          kind: 'error', action: 'refresh',
+          text: 'Another session is active — this session was superseded again. ' +
+            'Close the advisor in other tabs/devices, then refresh.' +
+            (state.payload ? ' Showing last data from ' + fmtTime(state.payload.generated_at) + '.' : ''),
+        };
+      } else if (e && /subscription_expired/.test(e.message || '')) {
+        await clearSession();
+        state.locked = true; state.greyed = false;
+        noteFailure('auth');
+        state.banner = null; // locked panel shows payment instructions only
+      } else if (e && /api_key_needed/.test(e.message || '')) {
+        state.setup = 'api'; state.banner = null;
+      } else if (e && (e.status === 401 || e.status === 403)) {
+        await clearSession();
+        state.greyed = !!state.payload;
+        noteFailure('auth');
+        state.banner = {
+          kind: 'error', action: 'api',
+          text: authBanner(e.status, e.message) +
+            (state.payload ? ' Showing last data from ' + fmtTime(state.payload.generated_at) + '.' : ''),
+        };
+      } else if (e && e.status === 429) {
+        noteFailure('rate', retryAfterMs(e.res || { headers: '' }));
+        state.banner = { kind: 'warn', text: 'Rate limited by the advisor server — retry after ' + fmtTime(new Date(state.backoffUntil).toISOString()) + '.' };
+      } else {
+        noteFailure('failure');
+        state.banner = {
+          kind: 'warn',
+          text: (state.payload
+            ? 'Offline — advisor server unreachable, showing cached data from ' + fmtTime(state.payload.generated_at) + '.'
+            : 'Advisor server unreachable (' + (e && e.message ? e.message : 'network error') + '). Check your connection, then refresh.') +
+            ' Retrying after ' + fmtTime(new Date(state.backoffUntil).toISOString()) + ' (backoff).',
+        };
+      }
+      render();
+    } finally {
+      state.loading = false;
+      state.refreshing = false;
+      render();
+    }
+  }
+
+  // ---------- holdings (local only, api.torn.com only) ----------
+  function parseHoldings(resp) {
+    const stocks = (state.payload && state.payload.stocks) || [];
+    const byId = {}, byAcr = {};
+    for (const s of stocks) {
+      if (s.id != null) byId[Number(s.id)] = String(s.acronym || '').toUpperCase();
+      if (s.acronym) byAcr[String(s.acronym).toUpperCase()] = String(s.acronym).toUpperCase();
+    }
+    const raw = resp && (resp.stocks || resp.stock || resp.holdings);
+    const list = Array.isArray(raw) ? raw
+      : raw && typeof raw === 'object' ? Object.entries(raw).map(([id, s]) => Object.assign({ id: Number(id) }, s)) : [];
+    const out = {};
+    for (const h of list) {
+      if (!h || typeof h !== 'object') continue;
+      const hid = h.id != null ? h.id : (h.stock_id != null ? h.stock_id : h.stockId);
+      const rawAcr = (typeof h.acronym === 'string' && h.acronym) ||
+        (typeof h.stock === 'string' && h.stock) ||
+        (typeof h.symbol === 'string' && h.symbol) || null;
+      const acr = rawAcr ? byAcr[String(rawAcr).trim().toUpperCase()] : byId[Number(hid)];
+      let shares = num(h.total_shares != null ? h.total_shares
+        : h.shares != null ? h.shares
+        : h.amount != null ? h.amount : h.quantity);
+      if (shares == null && Array.isArray(h.transactions)) {
+        shares = h.transactions.reduce((a, tx) => a + (num(tx.shares != null ? tx.shares : tx.amount) || 0), 0);
+      }
+      const lots = Array.isArray(h.transactions) ? h.transactions.map(tx => ({
+        shares: num(tx.shares != null ? tx.shares : tx.amount),
+        price: num(tx.price != null ? tx.price : tx.bought_price),
+        timestamp: num(tx.timestamp != null ? tx.timestamp : tx.time),
+      })).filter(l => l.shares != null && l.shares > 0) : [];
+      if (acr && shares != null && shares > 0) out[acr] = { shares, lots };
+    }
+    return out;
+  }
+
+  // Torn API calls are paced at least TORN_API_MIN_GAP_MS apart and
+  // never run concurrently, well under Torn's per-user rate limit.
+  let lastTornCallAt = 0;
+  let tornCallChain = Promise.resolve();
+  function tornXhr(url) {
+    const run = async () => {
+      const wait = lastTornCallAt + TORN_API_MIN_GAP_MS - Date.now();
+      if (wait > 0) await new Promise(r => setTimeout(r, wait));
+      lastTornCallAt = Date.now();
+      return xhr('GET', url);
+    };
+    const p = tornCallChain.then(run, run);
+    tornCallChain = p.then(() => {}, () => {});
+    return p;
+  }
+
+  // Live prices from v2/torn/stocks: {stocks:[{id, acronym,
+  // market:{price}}]}. Older/object shapes handled too. Matched to
+  // payload stocks by id first, then acronym. Local only.
+  function parseLivePrices(resp) {
+    const stocks = (state.payload && state.payload.stocks) || [];
+    const byId = {}, byAcr = {};
+    for (const s of stocks) {
+      if (s.id != null) byId[Number(s.id)] = String(s.acronym || '').toUpperCase();
+      if (s.acronym) byAcr[String(s.acronym).toUpperCase()] = String(s.acronym).toUpperCase();
+    }
+    const raw = resp && (resp.stocks || resp.stock);
+    const list = Array.isArray(raw) ? raw
+      : raw && typeof raw === 'object' ? Object.entries(raw).map(([id, s]) => Object.assign({ id: Number(id) }, s)) : [];
+    const out = {};
+    for (const h of list) {
+      if (!h || typeof h !== 'object') continue;
+      const hid = h.id != null ? h.id : (h.stock_id != null ? h.stock_id : h.stockId);
+      const rawAcr = (typeof h.acronym === 'string' && h.acronym) ||
+        (typeof h.stock === 'string' && h.stock) ||
+        (typeof h.symbol === 'string' && h.symbol) || null;
+      const acr = byId[Number(hid)] || (rawAcr ? byAcr[String(rawAcr).trim().toUpperCase()] : null);
+      const price = num(h.market && h.market.price != null ? h.market.price
+        : h.current_price != null ? h.current_price : h.price);
+      if (acr && price != null && price > 0) out[acr] = price;
+    }
+    return out;
+  }
+
+  async function refreshLivePrices(apiKey, force) {
+    if (!force && state.livePricesAt && Date.now() - state.livePricesAt < LIVE_PRICE_TTL_MS) return;
+    try {
+      const res = await tornXhr('https://api.torn.com/v2/torn/stocks?key=' + encodeURIComponent(apiKey));
+      const prices = res.json && !res.json.error ? parseLivePrices(res.json) : {};
+      if (Object.keys(prices).length) {
+        state.livePrices = prices;
+        state.livePricesAt = Date.now();
+        state.livePriceError = false;
+      } else {
+        state.livePriceError = true; // fall back to server payload price (labelled stale)
+      }
+    } catch (e) {
+      state.livePriceError = true;
+    }
+  }
+
+  // Effective price for P&L / cost math: live Torn price when fresh,
+  // otherwise the (possibly stale) server payload price.
+  function effectivePrice(stock) {
+    const acr = String(stock.acronym || '').toUpperCase();
+    const live = num(state.livePrices[acr]);
+    if (live != null && state.livePricesAt && Date.now() - state.livePricesAt < LIVE_PRICE_TTL_MS * 5) {
+      return { price: live, live: true };
+    }
+    return { price: num(stock.price), live: false };
+  }
+
+  async function refreshHoldings(force) {
+    const apiKey = String(await gmGet(K.apiKey, '') || '').trim();
+    if (!apiKey || !state.payload) return;
+    try {
+      let res = await tornXhr('https://api.torn.com/v2/user/stocks?key=' + encodeURIComponent(apiKey));
+      let holdings = res.json ? parseHoldings(res.json) : {};
+      if (!Object.keys(holdings).length) {
+        res = await tornXhr('https://api.torn.com/user/?selections=stocks&key=' + encodeURIComponent(apiKey));
+        if (res.json) holdings = parseHoldings(res.json);
+      }
+      if (res.json && res.json.error) {
+        state.banner = { kind: 'warn', action: 'api', text: 'Holdings unavailable: Torn API error ' + (res.json.error.code || '') + ' — check the API key (Limited Access). Signals still shown.' };
+      } else {
+        state.holdings = holdings;
+      }
+    } catch (e) {
+      // Keep previous holdings; signals remain usable without them.
+    }
+    await refreshLivePrices(apiKey, !!force);
+    render();
+  }
+
+  // ---------- local personalization ----------
+  // Owned blocks from the server block table: block 1 needs req shares,
+  // each further block doubles the increment, so n blocks need
+  // req * (2^n - 1) shares in total. If the shares owned fall short of
+  // the cumulative target for the next block, the next block is partly
+  // owned: only the remaining shares (cumulative target minus owned,
+  // e.g. req - shares for a partial first block) still need buying, so
+  // cost and ROI are figured on the remaining spend, not the full
+  // increment.
+  function ownedInfo(stock) {
+    const acr = String(stock.acronym || '').toUpperCase();
+    const shares = state.holdings[acr] ? state.holdings[acr].shares : 0;
+    const blocks = Array.isArray(stock.blocks) ? stock.blocks : [];
+    const nb = stock.next_block || null;
+    let req = blocks.length ? num(blocks[0].shares) : null;
+    if (!(req > 0) && nb) req = num(nb.shares);
+    let owned = 0;
+    if (req && req > 0 && shares > 0) {
+      while (shares >= req * (Math.pow(2, owned + 1) - 1)) owned++;
+    }
+    const eff = effectivePrice(stock);
+    const price = eff.price;
+    const makeNext = (n, fullShares, fullCost, baseRoi) => {
+      if (!(fullShares > 0)) return null;
+      const cumulative = (req && req > 0)
+        ? req * (Math.pow(2, owned + 1) - 1) // cumulative target for next block
+        : shares + fullShares;
+      let remaining = cumulative - shares;
+      if (!(remaining > 0) || remaining > fullShares) remaining = fullShares;
+      const partial = shares > 0 && remaining < fullShares;
+      return {
+        n,
+        shares: remaining, // shares still to buy (remaining when partial)
+        remaining,
+        fullShares,
+        cumulative,
+        partial,
+        cost: price != null ? remaining * price
+          : fullCost != null ? fullCost * remaining / fullShares : null,
+        // ROI on the spend still required; equals the server ROI when
+        // nothing of the block is owned yet.
+        roi: baseRoi != null ? baseRoi * fullShares / remaining : null,
+        baseRoi,
+      };
+    };
+    let next = null;
+    if (blocks.length) {
+      const row = blocks.find(b => Number(b.n) === owned + 1) || blocks[owned] || null;
+      if (row) {
+        const increment = num(row.shares) != null ? num(row.shares)
+          : (req && req > 0 ? req * Math.pow(2, owned) : null);
+        next = makeNext(Number(row.n) || owned + 1, increment, num(row.cost), num(row.roi_year_pct));
+      }
+    } else if (nb && owned === 0) {
+      next = makeNext(1, num(nb.shares), num(nb.cost), num(nb.roi_year_pct));
+    }
+    const lots = (state.holdings[acr] && Array.isArray(state.holdings[acr].lots)) ? state.holdings[acr].lots : [];
+    const lotRows = lots.map(l => {
+      const pl = (price != null && l.price != null) ? (price - l.price) * l.shares : null;
+      return Object.assign({}, l, { pl, plPct: (price != null && l.price) ? (price / l.price - 1) * 100 : null });
+    });
+    const costShares = lotRows.filter(l => l.price != null).reduce((a,l)=>a+l.shares,0);
+    const blended = costShares > 0 ? lotRows.filter(l=>l.price!=null).reduce((a,l)=>a+l.shares*l.price,0)/costShares : null;
+    const totalPl = lotRows.some(l=>l.pl!=null) ? lotRows.reduce((a,l)=>a+(l.pl||0),0) : null;
+    // partial progress toward next block
+    let progress = null;
+    if (next && shares > 0) {
+      const doneShares = next.fullShares - next.remaining;
+      progress = { doneShares, pct: next.fullShares>0 ? Math.max(0,Math.min(100,doneShares/next.fullShares*100)) : 0 };
+    }
+    return { shares, owned, next, lots: lotRows, blended, totalPl, progress, price, priceLive: eff.live };
+  }
+
+  function displaySignal(stock, tab, info) {
+    const raw = tab === 'swing' ? stock.signal_swing
+      : tab === 'day' ? stock.signal_day
+      : stock.signal_long;
+    if (!raw) return '—';
+    const sig = String(raw).toUpperCase();
+    if (sig === 'SELL' && !(info.shares > 0)) return 'AVOID';
+    if (tab === 'long' && sig === 'BUY' && info.owned >= 1) {
+      return (info.next && info.next.roi != null && info.next.roi >= 15) ? 'BUY NEXT' : 'HOLD';
+    }
+    return sig;
+  }
+
+  // ---------- skip / mute (local only, GM-persisted) ----------
+  // Muted stocks are excluded from Signals (Long/Swing/Day), Next Blocks
+  // and any rebalance ranking, but stay visible in the All tab (market /
+  // portfolio view) greyed out, where they can be unmuted. Nothing is
+  // auto-muted: estimate-benefit stocks are only flagged, the user
+  // decides. The list never leaves this browser.
+  const acrOf = s => String((s && s.acronym) || '').toUpperCase();
+  const isMuted = s => state.ignored.has(acrOf(s));
+  const isEstimate = s => !!s && (s.benefit_kind === 'estimate' ||
+    (Array.isArray(s.flags) && s.flags.includes('estimate_benefit')));
+  async function saveIgnored() {
+    await gmSet(K.ignored, JSON.stringify(Array.from(state.ignored).sort()));
+  }
+  async function setMuted(acr, muted) {
+    const q = String(acr || '').trim().toUpperCase();
+    if (!q) return;
+    if (muted) state.ignored.add(q); else state.ignored.delete(q);
+    await saveIgnored();
+    render();
+  }
+  function muteBtnHtml(s) {
+    const acr = acrOf(s);
+    return isMuted(s)
+      ? '<button type="button" class="tsa-mute tsa-unmute" data-tsa-unmute="' + esc(acr) + '" title="Unmute ' + esc(acr) + '">↩</button>'
+      : '<button type="button" class="tsa-mute" data-tsa-mute="' + esc(acr) + '" title="Skip / mute ' + esc(acr) + '">✕</button>';
+  }
+
+  // ---------- panel ----------
+  const CSS = `
+    #tsa-panel{position:fixed;top:6px;right:6px;width:min(360px,calc(100vw - 12px));max-height:calc(100vh - 68px);
+      background:#171717;border:1px solid #2a2a2a;border-radius:8px;z-index:999929;display:flex;flex-direction:column;
+      font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:11px;color:#e0e0e0;
+      box-shadow:0 8px 32px rgba(0,0,0,.5);overflow:hidden}
+    #tsa-panel *,#tsa-panel *::before,#tsa-panel *::after{box-sizing:border-box}
+    #tsa-panel.tsa-min{max-height:36px}
+    #tsa-panel .tsa-head{display:flex;align-items:center;justify-content:space-between;padding:6px 10px;background:#1e1e1e;flex-shrink:0;user-select:none}
+    #tsa-panel .tsa-title{font-weight:600;font-size:12px;color:#ddd;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    #tsa-panel .tsa-head button{background:none;border:none;color:#aaa;cursor:pointer;font-size:13px;padding:0 4px;line-height:1}
+    #tsa-panel .tsa-head button:hover{color:#fff}
+    #tsa-panel .tsa-tabs{display:flex;border-bottom:1px solid #2a2a2a;flex-shrink:0}
+    #tsa-panel .tsa-tabs button{flex:1;padding:5px 0;background:transparent;border:none;color:#888;cursor:pointer;font-size:11px;border-bottom:2px solid transparent}
+    #tsa-panel .tsa-tabs button.tsa-on{color:#fff;border-bottom-color:#4caf50}
+    #tsa-panel .tsa-controls{display:flex;gap:6px;padding:6px 8px;border-bottom:1px solid #262626;flex-shrink:0}
+    #tsa-panel .tsa-controls input{flex:1;min-width:0;padding:5px 7px;background:#0f0f0f;border:1px solid #333;border-radius:4px;color:#eee;font-size:11px}
+    #tsa-panel .tsa-controls select{flex:0 0 104px;padding:5px 4px;background:#0f0f0f;border:1px solid #333;border-radius:4px;color:#ccc;font-size:11px}
+    #tsa-panel .tsa-body{overflow-y:auto;overflow-x:hidden;flex:1;min-height:0}
+    #tsa-panel .tsa-body.tsa-greyed{opacity:.45;filter:grayscale(.7)}
+    #tsa-panel .tsa-meta{padding:5px 9px;color:#888;font-size:9.5px;line-height:1.4;border-bottom:1px solid #262626;overflow-wrap:anywhere}
+    #tsa-panel .tsa-banner{padding:6px 9px;font-size:10.5px;line-height:1.4;border-bottom:1px solid #262626;overflow-wrap:anywhere}
+    #tsa-panel .tsa-banner.tsa-info{background:#16222e;color:#9fc3e8}
+    #tsa-panel .tsa-banner.tsa-warn{background:#2e2410;color:#e8c97a}
+    #tsa-panel .tsa-banner.tsa-error{background:#331818;color:#f0a3a3}
+    #tsa-panel .tsa-banner button{margin-left:6px;background:#2a2a2a;border:1px solid #444;border-radius:4px;color:#eee;cursor:pointer;font-size:10px;padding:2px 7px}
+    #tsa-panel .tsa-summary{display:flex;gap:5px;padding:6px 8px;border-bottom:1px solid #262626;background:#141414;flex-wrap:wrap}
+    #tsa-panel .tsa-count{font-size:9.5px;font-weight:700;padding:2px 7px;border-radius:9px;border:1px solid #333;color:#aaa}
+    #tsa-panel .tsa-count.tsa-c-buy{color:#81c784;border-color:#2e5b31;background:#162416}
+    #tsa-panel .tsa-count.tsa-c-sell{color:#ef9a9a;border-color:#5b2e2e;background:#241616}
+    #tsa-panel .tsa-count.tsa-c-hold{color:#e8c97a;border-color:#5b4a2e;background:#242016}
+    #tsa-panel .tsa-group{padding:6px 9px 3px;font-size:9px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:#777;background:#111;border-bottom:1px solid #222}
+    #tsa-panel .tsa-card{padding:7px 9px;border-bottom:1px solid #2a2a2a;display:flex;gap:8px;align-items:flex-start;cursor:pointer;min-width:0}
+    #tsa-panel .tsa-card:hover{background:#1c1c1c}
+    #tsa-panel .tsa-badge{display:inline-flex;align-items:center;justify-content:center;flex:0 0 66px;width:66px;min-height:19px;
+      padding:2px 3px;border-radius:4px;font-size:9px;font-weight:700;line-height:1.1;white-space:normal;text-align:center;border:1px solid}
+    #tsa-panel .tsa-b-BUY,#tsa-panel .tsa-b-BUYNEXT{background:rgba(76,175,80,.14);color:#81c784;border-color:rgba(76,175,80,.45)}
+    #tsa-panel .tsa-b-HOLD{background:rgba(255,193,7,.10);color:#e8c97a;border-color:rgba(255,193,7,.35)}
+    #tsa-panel .tsa-b-SELL{background:rgba(244,67,54,.13);color:#ef9a9a;border-color:rgba(244,67,54,.45)}
+    #tsa-panel .tsa-b-AVOID{background:#222;color:#888;border-color:#383838}
+    #tsa-panel .tsa-main{flex:1;min-width:0}
+    #tsa-panel .tsa-line1{display:flex;justify-content:space-between;align-items:baseline;gap:8px;min-width:0}
+    #tsa-panel .tsa-acr{font-weight:700;color:#fff;font-size:11.5px}
+    #tsa-panel .tsa-price{color:#999;font-size:10.5px;white-space:nowrap}
+    #tsa-panel .tsa-owned{color:#81c784;font-size:9.5px;margin-left:5px;white-space:nowrap}
+    #tsa-panel .tsa-reason{color:#aaa;font-size:10px;margin-top:2px;line-height:1.35;overflow-wrap:anywhere}
+    #tsa-panel .tsa-tags{display:flex;gap:4px;margin-top:4px;flex-wrap:wrap}
+    #tsa-panel .tsa-tag{font-size:9px;padding:1px 5px;border-radius:3px;background:#2a2a2a;color:#aaa;white-space:nowrap}
+    #tsa-panel .tsa-tag.tsa-good{background:#1b3a1b;color:#81c784}
+    #tsa-panel .tsa-tag.tsa-bad{background:#3a1b1b;color:#ef9a9a}
+    #tsa-panel .tsa-tag.tsa-zone-buy{background:#1b3a1b;color:#81c784}
+    #tsa-panel .tsa-tag.tsa-zone-sell{background:#3a1b1b;color:#ef9a9a}
+    #tsa-panel .tsa-tag.tsa-estimate{background:#2e2410;color:#e8c97a;border:1px solid #5b4a2e}
+    #tsa-panel .tsa-mute{flex:0 0 auto;background:none;border:none;color:#777;cursor:pointer;font-size:11px;padding:1px 3px;line-height:1;border-radius:3px}
+    #tsa-panel .tsa-mute:hover{color:#ef9a9a;background:#2a2a2a}
+    #tsa-panel .tsa-unmute{color:#81c784}
+    #tsa-panel .tsa-unmute:hover{color:#a5d6a7}
+    #tsa-panel .tsa-card.tsa-muted{opacity:.55}
+    #tsa-panel .tsa-chip{display:inline-flex;align-items:center;gap:5px;background:#2a2a2a;border:1px solid #3a3a3a;border-radius:10px;padding:2px 4px 2px 9px;margin:0 5px 6px 0;font-weight:700;color:#eee}
+    #tsa-panel .tsa-chip button{background:none;border:none;color:#ef9a9a;cursor:pointer;font-size:11px;padding:0 3px;line-height:1}
+    #tsa-panel .tsa-quickmute{background:#2e2410;border:1px solid #5b4a2e;border-radius:10px;color:#e8c97a;cursor:pointer;font-size:10px;padding:2px 8px;margin:0 5px 6px 0}
+    #tsa-panel .tsa-count.tsa-c-muted{cursor:pointer;color:#aaa}
+    #tsa-panel .tsa-nb-head,#tsa-panel .tsa-nb-row{display:grid;grid-template-columns:54px 1fr 56px 50px 16px;gap:6px;align-items:center;padding:5px 9px;font-size:10px}
+    #tsa-panel .tsa-nb-head{font-size:9px;color:#666;text-transform:uppercase;border-bottom:1px solid #2a2a2a;background:#111}
+    #tsa-panel .tsa-nb-row{border-bottom:1px solid #242424;cursor:pointer;min-width:0}
+    #tsa-panel .tsa-nb-row:hover{background:#1e1e1e}
+    #tsa-panel .tsa-nb-row.tsa-wait{opacity:.62}
+    #tsa-panel .tsa-nb-sub{color:#888;font-size:9px;line-height:1.3;overflow-wrap:anywhere}
+    #tsa-panel .tsa-num{text-align:right;white-space:nowrap}
+    #tsa-panel .tsa-setup{padding:12px}
+    #tsa-panel .tsa-setup p{margin:0 0 8px;color:#ccc;line-height:1.5;overflow-wrap:anywhere}
+    #tsa-panel .tsa-setup input{width:100%;padding:7px 8px;background:#0f0f0f;border:1px solid #444;border-radius:4px;color:#fff;margin-bottom:8px}
+    #tsa-panel .tsa-setup button{background:#4caf50;border:none;border-radius:4px;color:#000;font-weight:600;cursor:pointer;padding:6px 14px;margin:0 6px 6px 0}
+    #tsa-panel .tsa-setup button.tsa-ghost{background:#2a2a2a;color:#ccc;font-weight:400}
+    #tsa-panel .tsa-lots{color:#999;font-size:9.5px;margin-top:3px;line-height:1.35;overflow-wrap:anywhere}
+    #tsa-panel .tsa-lots .tsa-pl-pos{color:#81c784}
+    #tsa-panel .tsa-lots .tsa-pl-neg{color:#ef9a9a}
+    #tsa-panel .tsa-tag.tsa-lotwarn{background:#2e2410;color:#e8c97a;border:1px solid #5b4a2e}
+    #tsa-panel .tsa-progress{height:5px;background:#2a2a2a;border-radius:3px;margin-top:4px;overflow:hidden}
+    #tsa-panel .tsa-progress i{display:block;height:100%;background:#4caf50;border-radius:3px}
+    #tsa-panel .tsa-spin{display:inline-block;animation:tsa-spin 0.8s linear infinite}
+    @keyframes tsa-spin{to{transform:rotate(360deg)}}
+    #tsa-panel .tsa-empty{padding:16px 12px;text-align:center;color:#888;line-height:1.5}
+    #tsa-panel .tsa-foot{padding:5px 9px;color:#666;font-size:9px;border-top:1px solid #262626;flex-shrink:0;line-height:1.35;display:flex;justify-content:space-between;gap:8px;align-items:center}
+    #tsa-panel .tsa-subchip{flex:none;background:#1b2a1b;color:#81c784;border:1px solid #2e4a2e;border-radius:999px;padding:1px 7px;font-size:9px;cursor:pointer;white-space:nowrap}
+    #tsa-panel .tsa-subchip.tsa-trial{background:#2e2410;color:#e8c97a;border-color:#5b4a2e}
+    @media (max-width:600px){#tsa-panel{width:calc(100vw - 12px);max-height:calc(100vh - 68px)}}
+  `;
+
+  function ensurePanel() {
+    if (panel && document.body.contains(panel)) return panel;
+    if (!document.getElementById('tsa-style')) {
+      const st = document.createElement('style');
+      st.id = 'tsa-style'; st.textContent = CSS;
+      document.head.appendChild(st);
+    }
+    if (!panel) {
+      panel = document.createElement('section');
+      panel.id = 'tsa-panel';
+      panel.innerHTML =
+        '<div class="tsa-head"><span class="tsa-title">Market Edge v' + VERSION + '</span>' +
+        '<button type="button" data-tsa="settings" title="Settings — skipped/muted stocks">⚙</button>' +
+        '<button type="button" data-tsa="refresh" title="Refresh now (forces fresh signals, holdings and live prices)">↻</button>' +
+        '<button type="button" data-tsa="min" title="Minimise">–</button></div>' +
+        '<div class="tsa-tabs">' +
+        '<button type="button" data-tsa-tab="long">Long</button>' +
+        '<button type="button" data-tsa-tab="swing">Swing</button>' +
+        '<button type="button" data-tsa-tab="day">Day</button>' +
+        '<button type="button" data-tsa-tab="next">Next</button>' +
+        '<button type="button" data-tsa-tab="all">All</button></div>' +
+        '<div class="tsa-controls">' +
+        '<input type="search" data-tsa-search placeholder="Filter stocks…" autocomplete="off">' +
+        '<select data-tsa-sort title="Sort by">' +
+        '<option value="signal">Sort: signal</option>' +
+        '<option value="roi">Sort: ROI</option></select></div>' +
+        '<div class="tsa-body"></div>' +
+        '<div class="tsa-foot"><span>Read-only advice — never trades. Holdings stay in your browser.</span><span class="tsa-foot-sub"></span></div>';
+      bodyEl = panel.querySelector('.tsa-body');
+
+      panel.addEventListener('click', onPanelClick);
+      panel.querySelector('[data-tsa-search]').addEventListener('input', e => {
+        state.query = e.target.value.trim().toLowerCase();
+        render();
+      });
+      panel.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && e.target.closest('[data-tsa-ignored-input]')) {
+          e.preventDefault();
+          const btn = panel.querySelector('[data-tsa="add-ignored"]');
+          if (btn) btn.click();
+        }
+      });
+      panel.querySelector('[data-tsa-sort]').addEventListener('change', e => {
+        state.sort = e.target.value;
+        gmSet(K.sort, state.sort);
+        render();
+      });
+    }
+    document.body.appendChild(panel);
+    return panel;
+  }
+
+  async function onPanelClick(e) {
+    const muteEl = e.target.closest('[data-tsa-mute]');
+    if (muteEl) { await setMuted(muteEl.getAttribute('data-tsa-mute'), true); return; }
+    const unmuteEl = e.target.closest('[data-tsa-unmute]');
+    if (unmuteEl) { await setMuted(unmuteEl.getAttribute('data-tsa-unmute'), false); return; }
+    const openEl = e.target.closest('[data-tsa-open]');
+    if (openEl && !e.target.closest('button,input,select')) { openStockInPage(openEl.getAttribute('data-tsa-open')); return; }
+    const tabBtn = e.target.closest('[data-tsa-tab]');
+    if (tabBtn) {
+      state.tab = tabBtn.getAttribute('data-tsa-tab');
+      gmSet(K.tab, state.tab);
+      render(); return;
+    }
+    const btn = e.target.closest('[data-tsa]');
+    if (!btn) return;
+    const act = btn.getAttribute('data-tsa');
+    if (act === 'min') {
+      panel.classList.toggle('tsa-min');
+      btn.textContent = panel.classList.contains('tsa-min') ? '+' : '–';
+    } else if (act === 'refresh') {
+      refresh(true);
+    } else if (act === 'save-api') {
+      const v = panel.querySelector('[data-tsa-api-input]').value.trim();
+      if (!v) return;
+      await gmSet(K.apiKey, v);
+      await gmSet(K.apiSkipped, '');
+      await gmSet(K.session, ''); await gmSet(K.uid, '');
+      state.setup = null; state.banner = null; state.locked = false;
+      render();
+      state.lastAttemptAt = 0; resetRetryState(); refresh(true);
+    } else if (act === 'skip-api') {
+      await gmSet(K.apiSkipped, '1');
+      state.setup = null;
+      render();
+      if (!state.payload) { state.lastAttemptAt = 0; refresh(true); }
+    } else if (act === 'clear-api') {
+      await gmSet(K.apiKey, ''); await gmSet(K.apiSkipped, '');
+      state.holdings = {}; state.livePrices = {}; state.livePricesAt = 0; state.setup = null;
+      render();
+    } else if (act === 'cancel-setup') {
+      state.setup = null; render();
+    } else if (act === 'settings') {
+      state.setup = state.setup === 'settings' ? null : 'settings'; render();
+    } else if (act === 'add-ignored') {
+      const input = panel.querySelector('[data-tsa-ignored-input]');
+      const q = String(input && input.value || '').trim().toUpperCase();
+      if (!/^[A-Z]{2,5}$/.test(q)) {
+        state.banner = { kind: 'warn', text: 'Enter a stock acronym like EVL.' }; render(); return;
+      }
+      const known = ((state.payload && state.payload.stocks) || []).map(acrOf);
+      if (known.length && !known.includes(q)) {
+        state.banner = { kind: 'warn', text: q + ' is not a known stock acronym.' }; render(); return;
+      }
+      state.banner = null;
+      await setMuted(q, true);
+    } else if (act === 'clear-ignored') {
+      state.ignored.clear();
+      await saveIgnored();
+      render();
+    }
+  }
+
+  // ---------- render ----------
+  function subCountdown() {
+    const sub = state.subscription;
+    if (!sub || !sub.expires_at) return '';
+    const ms = Date.parse(sub.expires_at) - Date.now();
+    if (ms <= 0) return 'expired';
+    const d = Math.floor(ms / 86400000), h = Math.floor(ms % 86400000 / 3600000),
+          m = Math.floor(ms % 3600000 / 60000);
+    return d + ' days, ' + h + ' hours, ' + m + ' minutes';
+  }
+  function subscriptionHtml() {
+    const sub = state.subscription;
+    if (!sub) return '';
+    const payee = sub.payee || { name: 'Bad-R', id: 2733604 };
+    const price = '1 Xanax = ' + sub.days_per_xanax + ' days' +
+      (sub.launch_promo ? ' (launch offer; normally 1 Xanax = ' + sub.normal_days_per_xanax + ' days)' : '');
+    if (state.locked || !sub.active) {
+      return '<div class="tsa-setup"><p><b>Your subscription has expired.</b></p>' +
+        '<p>You can extend it for ' + esc(price) + '.</p>' +
+        '<p>Send Xanax directly to <b>' + esc(payee.name) + ' [' + esc(payee.id) + ']</b>. ' +
+        'Process is automated and treated within a minute. You can send in bulk. ' +
+        "Don't use trade or parcels! No note needed — your Torn ID is detected automatically.</p>" +
+        '<button type="button" data-tsa="refresh">I sent it — check again</button></div>';
+    }
+    if (sub.status === 'trial') {
+      return '<div class="tsa-banner tsa-info">Free trial: expires in ' +
+        esc(subCountdown()) + '. Extend for ' + esc(price) +
+        ' — send Xanax directly to ' + esc(payee.name) + ' [' + esc(payee.id) +
+        '] (automated, bulk OK, no trade/parcels, no note needed).</div>';
+    }
+    return ''; // paid/active: unobtrusive footer chip only (see render)
+  }
+  function bannerHtml() {
+    const p = state.payload;
+    let stale = '';
+    if (p && !state.banner) {
+      const ageMin = num(p.data_age_minutes) != null ? num(p.data_age_minutes)
+        : p.generated_at ? (Date.now() - Date.parse(p.generated_at)) / 60000 : null;
+      if (ageMin != null && ageMin > 60) {
+        stale = '<div class="tsa-banner tsa-warn">Stale data — signals generated at ' +
+          esc(fmtTime(p.generated_at)) + ' (' + Math.round(ageMin) + ' min ago).</div>';
+      }
+    }
+    if (!state.banner) return stale;
+    const b = state.banner;
+    const action = b.action === 'api'
+        ? '<button type="button" data-tsa="setup-api">Change API key</button>'
+        : b.action === 'refresh'
+          ? '<button type="button" data-tsa="refresh">Refresh now</button>' : '';
+    return '<div class="tsa-banner tsa-' + esc(b.kind) + '">' + esc(b.text) + action + '</div>' + stale;
+  }
+
+  function subscriptionSettingsHtml() {
+    const sub = state.subscription;
+    if (!sub) return '';
+    const payee = sub.payee || { name: 'Bad-R', id: 2733604 };
+    const price = '1 Xanax = ' + sub.days_per_xanax + ' days' +
+      (sub.launch_promo ? ' (launch offer; normally 1 Xanax = ' + sub.normal_days_per_xanax + ' days)' : '');
+    const label = sub.status === 'trial' ? 'Free trial' : sub.active ? 'Subscription active' : 'Subscription expired';
+    return '<p><b>' + esc(label) + '</b> — expires in ' + esc(subCountdown()) + '.</p>' +
+      '<p>Extend for ' + esc(price) + ': send Xanax directly to <b>' + esc(payee.name) +
+      ' [' + esc(payee.id) + ']</b> (automated within a minute, bulk OK, no trade/parcels, no note needed).</p>' +
+      '<p style="color:#888">By Bad-R [2733604] · © Bad-R. All rights reserved.</p>';
+  }
+
+  function setupHtml() {
+    if (state.setup === 'api') {
+      return '<div class="tsa-setup">' +
+        '<p><b>Enter your Torn API key.</b> Your Torn ID is grabbed automatically ' +
+        'from it to start your 7-day free trial and track your subscription; ' +
+        'it also lets the panel show what you own and rank next benefit blocks.</p>' +
+        '<p><b>Limited Access is enough.</b> Never use a Full Access key — this ' +
+        'script does not need it. Create one in Torn: Settings → API Keys → ' +
+        'Create New Key → Limited Access.</p>' +
+        '<p>The key is stored only in Tampermonkey GM storage on this ' +
+        'browser and sent only to api.torn.com. Your holdings never leave ' +
+        'your browser.</p>' +
+        '<input type="password" data-tsa-api-input placeholder="Torn API key" autocomplete="off">' +
+        '<button type="button" data-tsa="save-api">Save</button>' +
+        '' +
+        '<button type="button" class="tsa-ghost" data-tsa="clear-api">Clear saved key</button>' +
+        '</div>';
+    }
+    if (state.setup === 'settings') {
+      const stocks = (state.payload && state.payload.stocks) || [];
+      const muted = Array.from(state.ignored).sort();
+      const estimateOpen = stocks.filter(s => isEstimate(s) && !isMuted(s));
+      return '<div class="tsa-setup">' + subscriptionSettingsHtml() +
+        '<p><b>Settings — skipped / muted stocks</b></p>' +
+        '<p>Muted stocks are hidden from Signals and Next Blocks, but stay ' +
+        'visible (greyed) in the All tab. The list is stored only in this ' +
+        'browser. Nothing is muted automatically.</p>' +
+        (muted.length
+          ? '<p>' + muted.map(a => '<span class="tsa-chip">' + esc(a) +
+              '<button type="button" data-tsa-unmute="' + esc(a) + '" title="Unmute ' + esc(a) + '">✕</button></span>').join('') + '</p>'
+          : '<p style="color:#888">No stocks muted yet. Use ✕ on any card or Next Blocks row.</p>') +
+        '<input type="text" data-tsa-ignored-input placeholder="Add acronym, e.g. EVL" autocomplete="off" style="text-transform:uppercase">' +
+        '<button type="button" data-tsa="add-ignored">Mute stock</button>' +
+        (muted.length ? '<button type="button" class="tsa-ghost" data-tsa="clear-ignored">Unmute all</button>' : '') +
+        '<button type="button" class="tsa-ghost" data-tsa="cancel-setup">Done</button>' +
+        (estimateOpen.length
+          ? '<p style="margin-top:8px">Estimate-benefit stocks (ROI is an upper-bound ' +
+            'estimate; real value depends on your level/stats — e.g. EVL happiness ' +
+            'at high stats):</p><p>' +
+            estimateOpen.map(s => '<button type="button" class="tsa-quickmute" data-tsa-mute="' + esc(acrOf(s)) +
+              '" title="Mute ' + esc(acrOf(s)) + '">✕ ' + esc(acrOf(s)) + '</button>').join('') + '</p>'
+          : '') +
+        '</div>';
+    }
+    return '';
+  }
+
+  function metaHtml() {
+    const p = state.payload;
+    if (!p) return '';
+    const bits = ['Updated ' + fmtTime(p.generated_at)];
+    if (num(p.data_age_minutes) != null) bits.push('data ' + Math.round(num(p.data_age_minutes)) + ' min old');
+    if (p.confidence) bits.push('confidence ' + p.confidence);
+    if (p.tier) bits.push(p.tier);
+    if (num(p.bank_apr_pct) != null) bits.push('bank APR ' + num(p.bank_apr_pct).toFixed(1) + '%');
+    const valuesAt = fmtDateTime(p.values_updated_at);
+    bits.push(valuesAt
+      ? 'item/bank values ' + valuesAt + (p.values_stale ? ' (stale — refresh failed, showing last good)' : '')
+      : 'item/bank values date unknown');
+    if (state.livePricesAt && !state.livePriceError) {
+      const ageS = Math.max(0, Math.round((Date.now() - state.livePricesAt) / 1000));
+      bits.push('prices live · ' + (ageS < 5 ? 'just now' : ageS + 's old'));
+    } else if (Object.keys(state.livePrices).length || state.livePriceError) {
+      bits.push('prices stale (server)');
+    }
+    return '<div class="tsa-meta">' + esc(bits.join(' · ')) + '</div>';
+  }
+
+  function filteredRows(includeMuted) {
+    const stocks = (state.payload && state.payload.stocks) || [];
+    let rows = stocks.map(s => ({ s, info: ownedInfo(s) }));
+    if (!includeMuted && state.tab !== 'all') rows = rows.filter(({ s }) => !isMuted(s));
+    if (state.query) {
+      rows = rows.filter(({ s }) =>
+        String(s.acronym || '').toLowerCase().includes(state.query) ||
+        String(s.name || '').toLowerCase().includes(state.query));
+    }
+    return rows;
+  }
+
+  // One zone label only — never "buy zone" and "above sell zone" together.
+  // Price position wins over the fundamental ROI zone: a stretched stock
+  // is labelled stretched even when its ROI still clears the threshold.
+  function zoneTag(s, sig) {
+    const flags = Array.isArray(s.flags) ? s.flags : [];
+    const p365 = s.pct ? num(s.pct.p365) : null;
+    if (flags.includes('insufficient_history')) return '<span class="tsa-tag">building history</span>';
+    if (flags.includes('stretched') || (p365 != null && p365 > 80))
+      return '<span class="tsa-tag tsa-zone-sell">stretched · p365 ' + Math.round(p365) + '</span>';
+    if (sig === 'BUY' || sig === 'BUY NEXT' || flags.includes('in_buy_zone'))
+      return '<span class="tsa-tag tsa-zone-buy">in buy zone</span>';
+    if (sig === 'SELL' || sig === 'AVOID' || flags.includes('above_sell_zone'))
+      return '<span class="tsa-tag tsa-zone-sell">above sell zone</span>';
+    return '';
+  }
+
+  function tabReason(s, info, sig) {
+    const pct = s.pct || {};
+    const p30 = num(pct.p30), p90 = num(pct.p90), p365 = num(pct.p365);
+    const roi = num(s.roi_year_pct);
+    const flags = Array.isArray(s.flags) ? s.flags : [];
+    if (state.tab === 'swing') {
+      if (sig === 'BUY') return 'Swing dip: ' + Math.round(p30) + 'th pct of 30d — buy the dip toward sell@.';
+      if (sig === 'SELL' || sig === 'AVOID') return 'Extended: ' + Math.round(p30) + 'th pct of 30d — ' + (info.shares > 0 ? 'take profit / trim.' : 'do not chase.');
+      return 'Mid-range: ' + Math.round(p30) + 'th pct of 30d, ' + Math.round(p90) + 'th of 90d — wait for a dip to buy@.';
+    }
+    if (state.tab === 'day') {
+      if (sig === 'BUY') return 'Day setup: deep 30d dip (' + Math.round(p30) + 'th pct) with enough volatility — fee is 0.1% each way.';
+      if (sig === 'SELL' || sig === 'AVOID') return 'Day exit: ' + Math.round(p30) + 'th pct of 30d — ' + (info.shares > 0 ? 'sell into strength.' : 'do not chase today.');
+      return 'No day trade: ' + Math.round(p30) + 'th pct of 30d — noise does not beat the fee.';
+    }
+    // long: server why, cleaned of contradictory zone wording
+    let why = String(s.why || '');
+    if (flags.includes('stretched')) why = why.replace(/ — already in the buy zone\.?/, ' — stretched, wait for a dip.');
+    if (info.owned >= 1 && sig === 'HOLD') why += ' You own ' + info.owned + ' block' + (info.owned > 1 ? 's' : '') + ' — hold.';
+    if (sig === 'AVOID') why += ' Not owned — do not buy here.';
+    if (roi == null && flags.includes('passive')) why = 'Passive utility benefit, price at the ' + Math.round(p365) + 'th pct of its year.';
+    return why;
+  }
+
+  function nextText(info) {
+    if (!info.next) return '';
+    return info.next.partial
+      ? 'Next #' + info.next.n + ': ' + fmtInt(info.next.remaining) + ' shares left · ' + fmtMoney(info.next.cost) + ' · ' + fmtRoi(info.next.roi) + '/yr on remaining'
+      : 'Next #' + info.next.n + ': ' + fmtShares(info.next.shares) + ' shares · ' + fmtMoney(info.next.cost) + ' · ' + fmtRoi(info.next.roi) + '/yr';
+  }
+
+
+  function fmtSignedMoney(v){ const n=num(v); if(n==null) return '—'; return (n>=0?'+':'−')+fmtMoney(Math.abs(n)).slice(0); }
+  function lotSummaryHtml(info){
+    if(!info.shares || !info.lots || !info.lots.length) return '';
+    const parts=info.lots.map(l=>{
+      const cls=l.pl==null?'':(l.pl>=0?'tsa-pl-pos':'tsa-pl-neg');
+      return fmtShares(l.shares)+' @ $'+fmtPrice(l.price)+(l.pl!=null?' <span class="'+cls+'">'+esc(fmtSignedMoney(l.pl))+(l.plPct!=null?' ('+(l.plPct>=0?'+':'')+l.plPct.toFixed(1)+'%)':'')+'</span>':'');
+    });
+    let s=info.lots.length+' lot'+(info.lots.length>1?'s':'')+': '+parts.join(' · ');
+    if(info.blended!=null) s+=' · blended $'+fmtPrice(info.blended);
+    if(info.totalPl!=null) s+=' · total <span class="'+(info.totalPl>=0?'tsa-pl-pos':'tsa-pl-neg')+'">'+esc(fmtSignedMoney(info.totalPl))+'</span>';
+    return '<div class="tsa-lots">'+s+'</div>';
+  }
+  function sellLotAdvice(info){
+    if(!info.lots || info.lots.length<2) return '';
+    const sorted=[...info.lots].filter(l=>l.price!=null).sort((a,b)=>b.price-a.price);
+    if(!sorted.length) return '';
+    const hi=sorted[0], lo=sorted[sorted.length-1];
+    if(hi.pl!=null && hi.pl<0) return 'Sell first: highest-cost lot '+fmtShares(hi.shares)+' @ $'+fmtPrice(hi.price)+' (loss lot) — frees cash, keeps cheaper profit lot; merging first would blend cost and lose this choice.';
+    return 'Sell first: highest-cost lot '+fmtShares(hi.shares)+' @ $'+fmtPrice(hi.price)+' — smallest gain, keep cheapest lot '+fmtShares(lo.shares)+' @ $'+fmtPrice(lo.price)+' running.';
+  }
+  function progressHtml(info){
+    if(!info.next || !info.progress || !(info.progress.doneShares>0)) return '';
+    return '<div class="tsa-lots">Block #'+info.next.n+' progress: '+fmtInt(info.progress.doneShares)+'/'+fmtInt(info.next.fullShares)+' sh ('+info.progress.pct.toFixed(0)+'%) · '+fmtInt(info.next.remaining)+' left · '+fmtMoney(info.next.cost)+'</div><div class="tsa-progress"><i style="width:'+info.progress.pct.toFixed(1)+'%"></i></div>';
+  }
+
+  function cardHtml(s, info, sig) {
+    const pct = s.pct || {};
+    const pctText = [pct.p30, pct.p90, pct.p365].map(v => num(v) == null ? '—' : String(Math.round(num(v)))).join('/');
+    const flags = Array.isArray(s.flags) ? s.flags : [];
+    const insufficient = flags.includes('insufficient_history');
+    const stretched = flags.includes('stretched') || (num(pct.p365) != null && num(pct.p365) > 80);
+    const buyTag = insufficient ? '<span class="tsa-tag">buy@ —</span>'
+      : num(s.buy_at) != null ? '<span class="tsa-tag tsa-good">buy@ $' + fmtPrice(s.buy_at) + '</span>'
+      : stretched ? '<span class="tsa-tag">buy@ on dip</span>'
+      : '<span class="tsa-tag tsa-good">buy@ now</span>';
+    const sellTag = insufficient ? '<span class="tsa-tag">sell@ —</span>'
+      : num(s.sell_at) != null ? '<span class="tsa-tag">sell@ $' + fmtPrice(s.sell_at) + '</span>'
+      : stretched ? '<span class="tsa-tag tsa-bad">sell@ passed</span>'
+      : '<span class="tsa-tag">sell@ near</span>';
+    const owned = info.shares > 0
+      ? '<span class="tsa-owned" title="' + fmtInt(info.shares) + ' shares">' + info.owned + ' blk · ' + fmtShares(info.shares) + '</span>' : '';
+    const estimate = isEstimate(s);
+    const reason = [tabReason(s, info, sig), (state.tab === 'long' || state.tab === 'all') ? nextText(info) : '',
+      estimate ? 'Estimate — value depends on level/stats.' : '',
+      sig==='SELL' ? sellLotAdvice(info) : '',
+      isMuted(s) ? 'Muted.' : ''].filter(Boolean).join(' ');
+    return '<div class="tsa-card' + (isMuted(s) ? ' tsa-muted' : '') + '" data-tsa-open="' + esc(s.acronym || '') + '" title="Open ' + esc(s.acronym || '') + ' in the stock list">' +
+      '<span class="tsa-badge tsa-b-' + sig.replace(/ /g, '') + '">' + esc(sig) + '</span>' +
+      '<div class="tsa-main"><div class="tsa-line1"><span><span class="tsa-acr">' + esc(s.acronym || '?') + '</span>' + owned + '</span>' +
+      '<span class="tsa-price" title="' + (info.priceLive ? 'Live Torn API price' : 'Server payload price (stale)') + '">$' + fmtPrice(info.price != null ? info.price : s.price) + (info.priceLive ? '' : ' ·stale') + '</span>' + muteBtnHtml(s) + '</div>' +
+      '<div class="tsa-reason">' + esc(reason) + '</div>' + lotSummaryHtml(info) + progressHtml(info) +
+      '<div class="tsa-tags">' +
+      (num(s.roi_year_pct) != null ? '<span class="tsa-tag">ROI ' + fmtRoi(s.roi_year_pct) + '/yr</span>' : '<span class="tsa-tag">passive</span>') +
+      '<span class="tsa-tag">p ' + pctText + '</span>' + buyTag + sellTag + zoneTag(s, sig) +
+      (info.lots && info.lots.length>1 ? '<span class="tsa-tag tsa-lotwarn" title="Merging lots blends cost basis and loses lot-level sell flexibility">'+info.lots.length+' lots — merging blends cost, loses lot sell choice</span>' : '') +
+      (estimate ? '<span class="tsa-tag tsa-estimate" title="' + esc(s.benefit_note || 'Estimated benefit — real value depends on your level/stats.') + '">⚠ estimate ROI</span>' : '') +
+      '</div></div></div>';
+  }
+
+  function signalRowsHtml() {
+    const order = { BUY: 0, 'BUY NEXT': 0, HOLD: 1, AVOID: 2, SELL: 3, '—': 4 };
+    const sigTab = state.tab === 'all' ? 'long' : state.tab;
+    const rows = filteredRows().map(r => Object.assign(r, { sig: displaySignal(r.s, sigTab, r.info) }));
+    const tie = (a, b) => {
+      if (state.tab === 'swing') return (num(a.s.pct && a.s.pct.p30) ?? 999) - (num(b.s.pct && b.s.pct.p30) ?? 999);
+      if (state.tab === 'day') return Math.abs((num(a.s.pct && a.s.pct.p30) ?? 50) - 50) * -1 - Math.abs((num(b.s.pct && b.s.pct.p30) ?? 50) - 50) * -1;
+      return (num(b.s.roi_year_pct) || -Infinity) - (num(a.s.roi_year_pct) || -Infinity);
+    };
+    rows.sort((a, b) => state.sort === 'roi'
+      ? (num(b.s.roi_year_pct) || -Infinity) - (num(a.s.roi_year_pct) || -Infinity)
+      : (order[a.sig] - order[b.sig]) || tie(a, b));
+    if (!rows.length) return '<div class="tsa-empty">No stocks match the filter.' +
+      (state.ignored.size && state.tab !== 'all'
+        ? ' ' + state.ignored.size + ' muted stock(s) are hidden here — see the All tab or Settings (⚙).' : '') + '</div>';
+    const counts = { buy: 0, hold: 0, sell: 0 };
+    rows.forEach(r => { if (r.sig.startsWith('BUY')) counts.buy++; else if (r.sig === 'HOLD') counts.hold++; else counts.sell++; });
+    const label = state.tab === 'long' ? 'Long-term' : state.tab === 'swing' ? 'Swing (30d)' : state.tab === 'all' ? 'All (long)' : 'Day';
+    let html = '<div class="tsa-summary"><span class="tsa-count tsa-c-buy">' + label + ' BUY ' + counts.buy + '</span>' +
+      '<span class="tsa-count tsa-c-hold">HOLD ' + counts.hold + '</span>' +
+      '<span class="tsa-count tsa-c-sell">SELL/AVOID ' + counts.sell + '</span>' +
+      (state.ignored.size ? '<span class="tsa-count tsa-c-muted" data-tsa="settings" title="Manage muted stocks">Muted ' + state.ignored.size + ' ⚙</span>' : '') +
+      '</div>';
+    let lastGroup = null;
+    for (const r of rows) {
+      const group = r.sig.startsWith('BUY') ? 'Buy' : r.sig === 'HOLD' ? 'Hold' : 'Sell / Avoid';
+      if (state.sort !== 'roi' && group !== lastGroup) { html += '<div class="tsa-group">' + group + '</div>'; lastGroup = group; }
+      html += cardHtml(r.s, r.info, r.sig);
+    }
+    return html;
+  }
+
+  function nextBlockRowsHtml() {
+    const rows = filteredRows().filter(r => r.info.next)
+      .map(r => {
+        const p365 = r.s.pct ? num(r.s.pct.p365) : null;
+        const stretched = (Array.isArray(r.s.flags) && r.s.flags.includes('stretched')) || (p365 != null && p365 > 80);
+        return Object.assign(r, { sig: displaySignal(r.s, 'long', r.info), stretched, p365 });
+      });
+    if (!rows.length) return '<div class="tsa-empty">No next-block data in the current payload.</div>';
+    const byRoi = (a, b) => (b.info.next.roi == null ? -Infinity : b.info.next.roi) - (a.info.next.roi == null ? -Infinity : a.info.next.roi);
+    const ready = rows.filter(r => !r.stretched).sort(byRoi);
+    const wait = rows.filter(r => r.stretched).sort(byRoi);
+    const rowHtml = (r, i) => {
+      const { s, info } = r;
+      return '<div class="tsa-nb-row' + (r.stretched ? ' tsa-wait' : '') + '" data-tsa-open="' + esc(s.acronym || '') + '">' +
+        '<span><b style="color:#fff">' + (i + 1) + '. ' + esc(s.acronym || '?') + '</b>' +
+        (r.stretched ? '<div class="tsa-nb-sub">stretched p365 ' + Math.round(r.p365) + ' — wait dip</div>' : '') + '</span>' +
+        '<span class="tsa-nb-sub">#' + info.next.n + ' · ' + fmtInt(info.next.remaining) + ' sh' + (info.next.partial ? ' left' : '') +
+        (info.shares > 0 ? ' · own ' + info.owned + ' blk' : '') +
+        (isEstimate(s) ? ' · <span style="color:#e8c97a" title="' + esc(s.benefit_note || 'Estimated benefit — real value depends on your level/stats.') + '">⚠ estimate</span>' : '') +
+        (info.progress && info.progress.doneShares>0 ? '<br>'+info.progress.pct.toFixed(0)+'% to block · '+fmtInt(info.next.remaining)+' left' : '') +
+        '<br>' + fmtMoney(info.next.cost) + ' remaining</span>' +
+        '<span class="tsa-num" style="color:#81c784;font-weight:700">' + fmtRoi(info.next.roi) + '/yr</span>' +
+        '<span class="tsa-badge tsa-b-' + r.sig.replace(/ /g, '') + '" style="flex:none;width:auto;min-width:50px">' + esc(r.sig) + '</span>' +
+        muteBtnHtml(s) + '</div>';
+    };
+    let html = '<div class="tsa-summary"><span class="tsa-count tsa-c-buy">Ready ' + ready.length + '</span>' +
+      '<span class="tsa-count tsa-c-sell">Wait for dip ' + wait.length + '</span>' +
+      (state.ignored.size ? '<span class="tsa-count tsa-c-muted" data-tsa="settings" title="Manage muted stocks">Muted ' + state.ignored.size + ' ⚙</span>' : '') +
+      '</div>' +
+      '<div class="tsa-nb-head"><span>Stock</span><span>Next block</span><span class="tsa-num">ROI/yr</span><span>Signal</span><span></span></div>';
+    html += '<div class="tsa-group">Next best blocks — not stretched</div>' + ready.map(rowHtml).join('');
+    if (wait.length) html += '<div class="tsa-group">Stretched — high ROI, wait for dip</div>' + wait.map((r, i) => rowHtml(r, ready.length + i)).join('');
+    return html;
+  }
+
+  // Click a card/row: scroll Torn's own stock row into view and open it.
+  function openStockInPage(acr) {
+    const q = String(acr || '').trim().toUpperCase();
+    if (!q) return;
+    const rows = Array.from(document.querySelectorAll('ul[class*="stock___"]'));
+    const target = rows.find(r => {
+      const img = r.querySelector('img[alt], [class*="logo"]');
+      const txt = (r.textContent || '').toUpperCase();
+      return (img && String(img.alt || '').toUpperCase().includes(q)) || new RegExp('\\b' + q + '\\b').test(txt.slice(0, 200));
+    });
+    if (!target) return;
+    try { target.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) { /* older browser */ }
+    const cell = target.querySelector('li[data-name="ownedTab"], li#ownedTab, li[class*="stockOwned___"]');
+    (cell || target.querySelector('li') || target).click();
+  }
+
+  function render() {
+    ensurePanel();
+    panel.querySelectorAll('[data-tsa-tab]').forEach(b =>
+      b.classList.toggle('tsa-on', b.getAttribute('data-tsa-tab') === state.tab));
+    const refreshBtn = panel.querySelector('[data-tsa="refresh"]');
+    if (refreshBtn) {
+      refreshBtn.disabled = !!state.refreshing;
+      refreshBtn.innerHTML = state.refreshing ? '<span class="tsa-spin">↻</span>' : '↻';
+      refreshBtn.title = state.refreshing ? 'Refreshing…' : 'Refresh now (forces fresh signals, holdings and live prices)';
+    }
+    const sortEl = panel.querySelector('[data-tsa-sort]');
+    if (sortEl && sortEl.value !== state.sort) sortEl.value = state.sort;
+    const footSub = panel.querySelector('.tsa-foot-sub');
+    if (footSub) {
+      const sub = state.subscription;
+      if (sub && sub.active && sub.status !== 'trial') {
+        const days = Math.max(0, Math.ceil((Date.parse(sub.expires_at) - Date.now()) / 86400000));
+        footSub.innerHTML = '<button type="button" class="tsa-subchip" data-tsa="settings" title="Subscription — click for details">● ' + days + 'd left</button>';
+      } else if (sub && sub.active && sub.status === 'trial') {
+        const days = Math.max(0, Math.ceil((Date.parse(sub.expires_at) - Date.now()) / 86400000));
+        footSub.innerHTML = '<button type="button" class="tsa-subchip tsa-trial" data-tsa="settings" title="Free trial — click for details">trial · ' + days + 'd</button>';
+      } else footSub.innerHTML = '';
+    }
+    bodyEl.classList.toggle('tsa-greyed', state.greyed && !state.setup);
+
+    if (state.setup) {
+      bodyEl.innerHTML = bannerHtml() + setupHtml() +
+        (state.payload ? metaHtml() + (state.tab === 'next' ? nextBlockRowsHtml() : signalRowsHtml()) : '');
+      return;
+    }
+    if (state.locked) { bodyEl.innerHTML = subscriptionHtml(); return; }
+    if (!state.payload) {
+      bodyEl.innerHTML = bannerHtml() +
+        '<div class="tsa-empty">' + (state.loading ? 'Connecting to advisor server…' :
+          'No signals yet. Use the refresh button, or set your Torn API key from the userscript menu.') + '</div>';
+      return;
+    }
+    bodyEl.innerHTML = subscriptionHtml() + bannerHtml() + metaHtml() +
+      (state.tab === 'next' ? nextBlockRowsHtml() : signalRowsHtml());
+  }
+
+  // ---------- keep panel alive across Torn page re-renders ----------
+  let observerQueued = false;
+  function watchPanel() {
+    const observer = new MutationObserver(mutations => {
+      if (panel && mutations.every(m => panel.contains(m.target))) return; // ignore own panel
+      if (observerQueued) return;
+      observerQueued = true;
+      requestAnimationFrame(() => {
+        observerQueued = false;
+        if (!panel || !document.body.contains(panel)) { ensurePanel(); render(); }
+      });
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+
+  // ---------- init ----------
+  async function init() {
+    ensurePanel();
+    state.tab = (await gmGet(K.tab, 'long')) || 'long';
+    if (!['long', 'swing', 'day', 'next', 'all'].includes(state.tab)) state.tab = 'long';
+    state.ignored = new Set((parseStored(await gmGet(K.ignored, null), []) || [])
+      .map(a => String(a).trim().toUpperCase()).filter(Boolean));
+    state.sort = (await gmGet(K.sort, 'signal')) || 'signal';
+    state.payload = parseStored(await gmGet(K.payload, null), null);
+    if (state.payload && !Array.isArray(state.payload.stocks)) state.payload = null;
+    render(); // instant render from cache, refresh in background
+
+    if (gmMenu) {
+      gmMenu('Market Edge: refresh', () => refresh(true));
+      gmMenu('Market Edge: skipped/muted stocks', () => { state.setup = 'settings'; ensurePanel(); render(); });
+      gmMenu('Market Edge: change Torn API key', () => { state.setup = 'api'; ensurePanel(); render(); });
+      gmMenu('Market Edge: clear Torn API key', async () => {
+        await gmSet(K.apiKey, ''); await gmSet(K.apiSkipped, '');
+        state.holdings = {}; render();
+      });
+    }
+
+    watchPanel();
+    // Background timer: refresh every 60s while the tab is visible,
+    // pause while hidden, and refresh on becoming visible again
+    // (still respecting the once-a-minute throttle and any backoff).
+    setInterval(() => { if (!document.hidden) refresh(false); }, REFRESH_MS);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refresh(false);
+    });
+
+    state.subscription = parseStored(await gmGet(K.subscription, null), null);
+    // One script for everyone: purge any pre-unification separate-access
+    // value/session so author and subscribers share the same ID flow.
+    if (String(await gmGet(K.version, '') || '') !== VERSION) {
+      await gmSet('tsa_srv_license', '');
+      await gmSet(K.session, ''); await gmSet(K.etag, '');
+      await gmSet(K.version, VERSION);
+    }
+    const apiKey = String(await gmGet(K.apiKey, '') || '').trim();
+    if (!apiKey && !Number(await gmGet(K.uid, 0))) { state.setup = 'api'; render(); return; }
+    refresh(false);
+  }
+
+  init();
+})();
