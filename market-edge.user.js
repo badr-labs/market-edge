@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.0.3
+// @version      1.0.4
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.0.3 — by Bad-R [2733604].
+ * Market Edge 1.0.4 — by Bad-R [2733604].
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
@@ -74,7 +74,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.0.3';
+  const VERSION = '1.0.4';
   const SERVER = 'https://market-edge.tailf7c1a7.ts.net';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
   const LIVE_PRICE_TTL_MS = 60_000; // live Torn prices cached 60s
@@ -91,6 +91,7 @@
     ignored: 'tsa_srv_ignored_stocks',
     uid: 'tsa_srv_torn_id',
     subscription: 'tsa_srv_subscription',
+    pos: 'tsa_srv_panel_pos',
   };
 
   // ---------- state ----------
@@ -696,10 +697,10 @@
       font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:11px;color:#e0e0e0;
       box-shadow:0 8px 32px rgba(0,0,0,.5);overflow:hidden}
     #tsa-panel *,#tsa-panel *::before,#tsa-panel *::after{box-sizing:border-box}
-    #tsa-panel.tsa-min{max-height:36px}
-    #tsa-panel .tsa-head{display:flex;align-items:center;justify-content:space-between;padding:6px 10px;background:#1e1e1e;flex-shrink:0;user-select:none}
-    #tsa-panel .tsa-title{font-weight:600;font-size:12px;color:#ddd;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    #tsa-panel .tsa-head button{background:none;border:none;color:#aaa;cursor:pointer;font-size:13px;padding:0 4px;line-height:1}
+    #tsa-panel.tsa-min{max-height:40px}
+    #tsa-panel .tsa-head{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:8px 10px;background:#1e1e1e;flex-shrink:0;user-select:none;cursor:move;touch-action:none;min-height:34px}
+    #tsa-panel .tsa-title{flex:1;min-width:0;font-weight:600;font-size:12px;line-height:1.45;color:#ddd;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:1px 0}
+    #tsa-panel .tsa-head button{flex:none;background:none;border:none;color:#aaa;cursor:pointer;font-size:13px;padding:2px 4px;line-height:1.3}
     #tsa-panel .tsa-head button:hover{color:#fff}
     #tsa-panel .tsa-tabs{display:flex;border-bottom:1px solid #2a2a2a;flex-shrink:0}
     #tsa-panel .tsa-tabs button{flex:1;padding:5px 0;background:transparent;border:none;color:#888;cursor:pointer;font-size:11px;border-bottom:2px solid transparent}
@@ -775,8 +776,136 @@
     #tsa-panel .tsa-foot{padding:5px 9px;color:#666;font-size:9px;border-top:1px solid #262626;flex-shrink:0;line-height:1.35;display:flex;justify-content:space-between;gap:8px;align-items:center}
     #tsa-panel .tsa-subchip{flex:none;background:#1b2a1b;color:#81c784;border:1px solid #2e4a2e;border-radius:999px;padding:1px 7px;font-size:9px;cursor:pointer;white-space:nowrap}
     #tsa-panel .tsa-subchip.tsa-trial{background:#2e2410;color:#e8c97a;border-color:#5b4a2e}
+
+    /* light theme: follows Torn */
+    #tsa-panel.tsa-light{background:#f7f7f5;border-color:#cfcfc9;color:#222;box-shadow:0 8px 32px rgba(0,0,0,.25)}
+    #tsa-panel.tsa-light .tsa-head{background:#ececea}
+    #tsa-panel.tsa-light .tsa-title{color:#222}
+    #tsa-panel.tsa-light .tsa-head button{color:#555}
+    #tsa-panel.tsa-light .tsa-head button:hover{color:#000}
+    #tsa-panel.tsa-light .tsa-tabs{border-bottom-color:#d8d8d2}
+    #tsa-panel.tsa-light .tsa-tabs button{color:#666}
+    #tsa-panel.tsa-light .tsa-tabs button.tsa-on{color:#111}
+    #tsa-panel.tsa-light .tsa-controls{border-bottom-color:#ddd}
+    #tsa-panel.tsa-light .tsa-controls input,#tsa-panel.tsa-light .tsa-controls select{background:#fff;border-color:#c9c9c2;color:#222}
+    #tsa-panel.tsa-light .tsa-meta{color:#666;border-bottom-color:#ddd}
+    #tsa-panel.tsa-light .tsa-banner{border-bottom-color:#ddd}
+    #tsa-panel.tsa-light .tsa-summary{background:#efefec;border-bottom-color:#ddd}
+    #tsa-panel.tsa-light .tsa-count{border-color:#c9c9c2;color:#555}
+    #tsa-panel.tsa-light .tsa-group{color:#666;background:#ececea;border-bottom-color:#ddd}
+    #tsa-panel.tsa-light .tsa-card{border-bottom-color:#ddd}
+    #tsa-panel.tsa-light .tsa-card:hover{background:#efefec}
+    #tsa-panel.tsa-light .tsa-acr{color:#111}
+    #tsa-panel.tsa-light .tsa-price{color:#666}
+    #tsa-panel.tsa-light .tsa-reason{color:#555}
+    #tsa-panel.tsa-light .tsa-tag{background:#e6e6e0;color:#555}
+    #tsa-panel.tsa-light .tsa-mute{color:#888}
+    #tsa-panel.tsa-light .tsa-chip{background:#e6e6e0;border-color:#c9c9c2;color:#222}
+    #tsa-panel.tsa-light .tsa-nb-head{color:#777;border-bottom-color:#ddd;background:#ececea}
+    #tsa-panel.tsa-light .tsa-nb-row{border-bottom-color:#e2e2dc}
+    #tsa-panel.tsa-light .tsa-nb-row:hover{background:#efefec}
+    #tsa-panel.tsa-light .tsa-nb-sub{color:#777}
+    #tsa-panel.tsa-light .tsa-setup p{color:#333}
+    #tsa-panel.tsa-light .tsa-setup input{background:#fff;border-color:#c9c9c2;color:#111}
+    #tsa-panel.tsa-light .tsa-setup button.tsa-ghost{background:#e6e6e0;color:#333}
+    #tsa-panel.tsa-light .tsa-lots{color:#666}
+    #tsa-panel.tsa-light .tsa-progress{background:#ddd}
+    #tsa-panel.tsa-light .tsa-empty{color:#777}
+    #tsa-panel.tsa-light .tsa-foot{color:#777;border-top-color:#ddd}
     @media (max-width:600px){#tsa-panel{width:calc(100vw - 12px);max-height:calc(100vh - 68px)}}
   `;
+
+  // ---------- theme: follow Torn dark/light ----------
+  function tornIsLight() {
+    const els = [document.documentElement, document.body];
+    for (const el of els) {
+      if (!el) continue;
+      const marker = ((el.className || '') + ' ' + (el.getAttribute && (el.getAttribute('data-theme') || el.getAttribute('data-color-mode') || ''))).toLowerCase();
+      if (/\blight\b|light-mode|theme-light/.test(marker)) return true;
+      if (/\bdark\b|dark-mode|theme-dark/.test(marker)) return false;
+    }
+    // Fallback: luminance of the page background.
+    for (const el of els) {
+      if (!el) continue;
+      const m = String(getComputedStyle(el).backgroundColor || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+      if (m && (m[4] === undefined || Number(m[4]) > 0)) {
+        const lum = (0.299 * +m[1] + 0.587 * +m[2] + 0.114 * +m[3]) / 255;
+        return lum > 0.55;
+      }
+    }
+    return false;
+  }
+  function applyTheme() {
+    if (panel) panel.classList.toggle('tsa-light', tornIsLight());
+  }
+  let themeObserver = null;
+  function watchTheme() {
+    applyTheme();
+    if (themeObserver) return;
+    themeObserver = new MutationObserver(applyTheme);
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-theme', 'data-color-mode'] });
+    if (document.body) themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class', 'style', 'data-theme', 'data-color-mode'] });
+  }
+
+  // ---------- draggable panel (position persisted locally) ----------
+  function clampPanelPos(left, top) {
+    const w = panel ? panel.offsetWidth : 360;
+    return {
+      left: Math.min(Math.max(0, left), Math.max(0, window.innerWidth - Math.min(w, 80))),
+      top: Math.min(Math.max(0, top), Math.max(0, window.innerHeight - 40)),
+    };
+  }
+  function setPanelPos(left, top) {
+    if (!panel) return;
+    const pos = clampPanelPos(left, top);
+    panel.style.left = pos.left + 'px';
+    panel.style.top = pos.top + 'px';
+    panel.style.right = 'auto';
+  }
+  async function restorePanelPos() {
+    const pos = parseStored(await gmGet(K.pos, null), null);
+    if (pos && isFinite(pos.left) && isFinite(pos.top)) setPanelPos(Number(pos.left), Number(pos.top));
+  }
+  async function resetPanelPos() {
+    if (!panel) return;
+    panel.style.left = ''; panel.style.top = ''; panel.style.right = '';
+    await gmSet(K.pos, '');
+  }
+  function wireDrag() {
+    const head = panel.querySelector('.tsa-head');
+    if (!head || head.dataset.tsaDrag) return;
+    head.dataset.tsaDrag = '1';
+    head.title = 'Drag to move · double-click to reset position';
+    let drag = null;
+    head.addEventListener('pointerdown', e => {
+      if (e.target.closest('button')) return;
+      const r = panel.getBoundingClientRect();
+      drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+      head.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    });
+    head.addEventListener('pointermove', e => {
+      if (drag) setPanelPos(e.clientX - drag.dx, e.clientY - drag.dy);
+    });
+    const end = async () => {
+      if (!drag) return;
+      drag = null;
+      const r = panel.getBoundingClientRect();
+      await gmSet(K.pos, JSON.stringify({ left: Math.round(r.left), top: Math.round(r.top) }));
+    };
+    head.addEventListener('pointerup', end);
+    head.addEventListener('pointercancel', end);
+    head.addEventListener('dblclick', e => {
+      if (!e.target.closest('button')) resetPanelPos();
+    });
+    window.addEventListener('resize', () => {
+      if (panel.style.left) {
+        const r = panel.getBoundingClientRect();
+        setPanelPos(r.left, r.top);
+      }
+    });
+  }
+
 
   function ensurePanel() {
     if (panel && document.body.contains(panel)) return panel;
@@ -827,6 +956,9 @@
       });
     }
     document.body.appendChild(panel);
+    wireDrag();
+    watchTheme();
+    restorePanelPos();
     return panel;
   }
 
@@ -869,6 +1001,8 @@
       await gmSet(K.apiKey, ''); await gmSet(K.apiSkipped, '');
       state.holdings = {}; state.livePrices = {}; state.livePricesAt = 0; state.setup = null;
       render();
+    } else if (act === 'reset-pos') {
+      await resetPanelPos();
     } else if (act === 'cancel-setup') {
       state.setup = null; render();
     } else if (act === 'settings') {
@@ -1000,6 +1134,7 @@
         '<input type="text" data-tsa-ignored-input placeholder="Add acronym, e.g. EVL" autocomplete="off" style="text-transform:uppercase">' +
         '<button type="button" data-tsa="add-ignored">Mute stock</button>' +
         (muted.length ? '<button type="button" class="tsa-ghost" data-tsa="clear-ignored">Unmute all</button>' : '') +
+        '<button type="button" class="tsa-ghost" data-tsa="reset-pos">Reset panel position</button>' +
         '<button type="button" class="tsa-ghost" data-tsa="cancel-setup">Done</button>' +
         (estimateOpen.length
           ? '<p style="margin-top:8px">Estimate-benefit stocks (ROI is an upper-bound ' +
