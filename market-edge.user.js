@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.0.4
+// @version      1.0.5
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.0.4 — by Bad-R [2733604].
+ * Market Edge 1.0.5 — by Bad-R [2733604].
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
@@ -32,8 +32,8 @@
  *
  * Disclosure: This script connects to a private advisor server at
  * market-edge.tailf7c1a7.ts.net over HTTPS to fetch stock signals. It sends
- * only your Torn user ID (auto-grabbed via your API key from
- * api.torn.com, for trial/subscription tracking). This is the single
+ * your Torn ID, Torn name and script version (ID/name auto-grabbed
+ * via your API key from api.torn.com, for trial/subscription tracking). This is the single
  * Market Edge script for everyone, including its author. Your Torn
  * API key is sent only to
  * api.torn.com. Your holdings, cash and trades never leave your
@@ -74,7 +74,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.0.4';
+  const VERSION = '1.0.5';
   const SERVER = 'https://market-edge.tailf7c1a7.ts.net';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
   const LIVE_PRICE_TTL_MS = 60_000; // live Torn prices cached 60s
