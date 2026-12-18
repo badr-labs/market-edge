@@ -9,7 +9,7 @@ Server-fed Torn stock signals by **Bad-R [2733604]**.
 - Send Xanax directly to Bad-R [2733604]; automated within a minute, bulk OK, no trade/parcels, no note needed
 
 ## Install
-Install `market-edge.user.js` (the single Market Edge script, v1.0.1 — same for everyone, author included) with Tampermonkey / TornPDA, open Torn stocks page, enter Limited Access API key.
+Install `market-edge.user.js` (the single Market Edge script, v1.0.2 — same for everyone, author included) with Tampermonkey / TornPDA, open Torn stocks page, enter Limited Access API key.
 
 ## Disclosure
 Connects to market-edge.tailf7c1a7.ts.net over HTTPS for signals. Sends only your Torn user ID for trial/subscription tracking. Holdings/cash/trades never leave your browser.
