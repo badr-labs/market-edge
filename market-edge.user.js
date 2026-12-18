@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.0.2
+// @version      1.0.3
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.0.2 — by Bad-R [2733604].
+ * Market Edge 1.0.3 — by Bad-R [2733604].
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
@@ -74,7 +74,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.0.2';
+  const VERSION = '1.0.3';
   const SERVER = 'https://market-edge.tailf7c1a7.ts.net';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
   const LIVE_PRICE_TTL_MS = 60_000; // live Torn prices cached 60s
@@ -115,7 +115,7 @@
     backoffKind: null,      // 'rate' | 'superseded' | 'auth' | 'failure'
     consecutiveFailures: 0, // drives exponential backoff; reset on success
     supersededStreak: 0,    // consecutive refreshes hit by session_superseded
-    subscription: null,     // {status:trial|active|expired, expires_at, days_per_xanax, payee}
+    subscription: null,     // {status:trial|active|unlimited|expired, unlimited, expires_at, days_per_xanax, payee}
     locked: false,          // expired: payment instructions only, no signals
   };
   let panel = null;
@@ -893,8 +893,12 @@
   }
 
   // ---------- render ----------
+  function isUnlimited(sub) {
+    return !!sub && (sub.unlimited === true || sub.status === 'unlimited');
+  }
   function subCountdown() {
     const sub = state.subscription;
+    if (isUnlimited(sub)) return 'unlimited';
     if (!sub || !sub.expires_at) return '';
     const ms = Date.parse(sub.expires_at) - Date.now();
     if (ms <= 0) return 'expired';
@@ -916,6 +920,7 @@
         "Don't use trade or parcels! No note needed — your Torn ID is detected automatically.</p>" +
         '<button type="button" data-tsa="refresh">I sent it — check again</button></div>';
     }
+    if (isUnlimited(sub)) return ''; // lifetime: footer chip only
     if (sub.status === 'trial') {
       return '<div class="tsa-banner tsa-info">Free trial: expires in ' +
         esc(subCountdown()) + '. Extend for ' + esc(price) +
@@ -950,6 +955,10 @@
     const payee = sub.payee || { name: 'Bad-R', id: 2733604 };
     const price = '1 Xanax = ' + sub.days_per_xanax + ' days' +
       (sub.launch_promo ? ' (launch offer; normally 1 Xanax = ' + sub.normal_days_per_xanax + ' days)' : '');
+    if (isUnlimited(sub)) {
+      return '<p><b>Unlimited access</b> — lifetime, no expiry.</p>' +
+        '<p style="color:#888">By Bad-R [2733604] · © Bad-R. All rights reserved.</p>';
+    }
     const label = sub.status === 'trial' ? 'Free trial' : sub.active ? 'Subscription active' : 'Subscription expired';
     return '<p><b>' + esc(label) + '</b> — expires in ' + esc(subCountdown()) + '.</p>' +
       '<p>Extend for ' + esc(price) + ': send Xanax directly to <b>' + esc(payee.name) +
@@ -1242,7 +1251,9 @@
     const footSub = panel.querySelector('.tsa-foot-sub');
     if (footSub) {
       const sub = state.subscription;
-      if (sub && sub.active && sub.status !== 'trial') {
+      if (sub && sub.active && isUnlimited(sub)) {
+        footSub.innerHTML = '<button type="button" class="tsa-subchip" data-tsa="settings" title="Unlimited access — click for details">● unlimited</button>';
+      } else if (sub && sub.active && sub.status !== 'trial') {
         const days = Math.max(0, Math.ceil((Date.parse(sub.expires_at) - Date.now()) / 86400000));
         footSub.innerHTML = '<button type="button" class="tsa-subchip" data-tsa="settings" title="Subscription — click for details">● ' + days + 'd left</button>';
       } else if (sub && sub.active && sub.status === 'trial') {
