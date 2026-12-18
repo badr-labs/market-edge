@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.0.5
+// @version      1.0.6
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.0.5 — by Bad-R [2733604].
+ * Market Edge 1.0.6 — by Bad-R [2733604].
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
@@ -74,7 +74,8 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.0.5';
+  const VERSION = '1.0.6';
+  const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
   const SERVER = 'https://market-edge.tailf7c1a7.ts.net';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
   const LIVE_PRICE_TTL_MS = 60_000; // live Torn prices cached 60s
@@ -635,28 +636,52 @@
     }
     const lots = (state.holdings[acr] && Array.isArray(state.holdings[acr].lots)) ? state.holdings[acr].lots : [];
     const lotRows = lots.map(l => {
-      const pl = (price != null && l.price != null) ? (price - l.price) * l.shares : null;
-      return Object.assign({}, l, { pl, plPct: (price != null && l.price) ? (price / l.price - 1) * 100 : null });
+      const grossPl = (price != null && l.price != null) ? (price - l.price) * l.shares : null;
+      const fee = (price != null) ? price * l.shares * SELL_FEE_RATE : null;
+      const pl = grossPl != null ? grossPl - fee : null; // net of 0.1% sell fee
+      const cost = l.price != null ? l.price * l.shares : null;
+      return Object.assign({}, l, {
+        pl, grossPl, fee,
+        plPct: (pl != null && cost > 0) ? pl / cost * 100 : null,
+        breakEven: l.price != null ? l.price / (1 - SELL_FEE_RATE) : null,
+        netProceeds: price != null ? price * l.shares * (1 - SELL_FEE_RATE) : null,
+      });
     });
     const costShares = lotRows.filter(l => l.price != null).reduce((a,l)=>a+l.shares,0);
     const blended = costShares > 0 ? lotRows.filter(l=>l.price!=null).reduce((a,l)=>a+l.shares*l.price,0)/costShares : null;
     const totalPl = lotRows.some(l=>l.pl!=null) ? lotRows.reduce((a,l)=>a+(l.pl||0),0) : null;
+    const totalGrossPl = lotRows.some(l=>l.grossPl!=null) ? lotRows.reduce((a,l)=>a+(l.grossPl||0),0) : null;
+    const totalFee = (price != null && shares > 0) ? price * shares * SELL_FEE_RATE : null;
+    const breakEven = blended != null ? blended / (1 - SELL_FEE_RATE) : null;
+    const netProfitable = totalPl != null ? totalPl > 0 : null;
     // partial progress toward next block
     let progress = null;
     if (next && shares > 0) {
       const doneShares = next.fullShares - next.remaining;
       progress = { doneShares, pct: next.fullShares>0 ? Math.max(0,Math.min(100,doneShares/next.fullShares*100)) : 0 };
     }
-    return { shares, owned, next, lots: lotRows, blended, totalPl, progress, price, priceLive: eff.live };
+    return { shares, owned, next, lots: lotRows, blended, totalPl, totalGrossPl, totalFee, breakEven, netProfitable, progress, price, priceLive: eff.live };
   }
 
-  function displaySignal(stock, tab, info) {
+  function rawSignal(stock, tab) {
     const raw = tab === 'swing' ? stock.signal_swing
       : tab === 'day' ? stock.signal_day
       : stock.signal_long;
-    if (!raw) return '—';
-    const sig = String(raw).toUpperCase();
+    return raw ? String(raw).toUpperCase() : null;
+  }
+  // A SELL is only shown when selling now is net profitable after
+  // Torn's 0.1% sell fee (when lot cost is known). Otherwise HOLD
+  // until the break-even price, so the fee never turns a shown
+  // profit into a real loss.
+  function feeBlockedSell(stock, tab, info) {
+    return rawSignal(stock, tab) === 'SELL' && info.shares > 0 &&
+      info.netProfitable === false;
+  }
+  function displaySignal(stock, tab, info) {
+    const sig = rawSignal(stock, tab);
+    if (!sig) return '—';
     if (sig === 'SELL' && !(info.shares > 0)) return 'AVOID';
+    if (feeBlockedSell(stock, tab, info)) return 'HOLD';
     if (tab === 'long' && sig === 'BUY' && info.owned >= 1) {
       return (info.next && info.next.roi != null && info.next.roi >= 15) ? 'BUY NEXT' : 'HOLD';
     }
@@ -1208,7 +1233,7 @@
       return 'Mid-range: ' + Math.round(p30) + 'th pct of 30d, ' + Math.round(p90) + 'th of 90d — wait for a dip to buy@.';
     }
     if (state.tab === 'day') {
-      if (sig === 'BUY') return 'Day setup: deep 30d dip (' + Math.round(p30) + 'th pct) with enough volatility — fee is 0.1% each way.';
+      if (sig === 'BUY') return 'Day setup: deep 30d dip (' + Math.round(p30) + 'th pct) with enough volatility — sell fee is 0.1% (buying has no fee).';
       if (sig === 'SELL' || sig === 'AVOID') return 'Day exit: ' + Math.round(p30) + 'th pct of 30d — ' + (info.shares > 0 ? 'sell into strength.' : 'do not chase today.');
       return 'No day trade: ' + Math.round(p30) + 'th pct of 30d — noise does not beat the fee.';
     }
@@ -1234,11 +1259,11 @@
     if(!info.shares || !info.lots || !info.lots.length) return '';
     const parts=info.lots.map(l=>{
       const cls=l.pl==null?'':(l.pl>=0?'tsa-pl-pos':'tsa-pl-neg');
-      return fmtShares(l.shares)+' @ $'+fmtPrice(l.price)+(l.pl!=null?' <span class="'+cls+'">'+esc(fmtSignedMoney(l.pl))+(l.plPct!=null?' ('+(l.plPct>=0?'+':'')+l.plPct.toFixed(1)+'%)':'')+'</span>':'');
+      return fmtShares(l.shares)+' @ $'+fmtPrice(l.price)+(l.pl!=null?' <span class="'+cls+'">net '+esc(fmtSignedMoney(l.pl))+(l.plPct!=null?' ('+(l.plPct>=0?'+':'')+l.plPct.toFixed(1)+'%)':'')+'</span>'+(l.breakEven!=null?' be $'+fmtPrice(l.breakEven):''):'');
     });
     let s=info.lots.length+' lot'+(info.lots.length>1?'s':'')+': '+parts.join(' · ');
     if(info.blended!=null) s+=' · blended $'+fmtPrice(info.blended);
-    if(info.totalPl!=null) s+=' · total <span class="'+(info.totalPl>=0?'tsa-pl-pos':'tsa-pl-neg')+'">'+esc(fmtSignedMoney(info.totalPl))+'</span>';
+    if(info.totalPl!=null) s+=' · total net <span class="'+(info.totalPl>=0?'tsa-pl-pos':'tsa-pl-neg')+'">'+esc(fmtSignedMoney(info.totalPl))+'</span>'+(info.totalFee!=null?' after 0.1% sell fee '+fmtMoney(info.totalFee):'')+(info.breakEven!=null?' · break-even $'+fmtPrice(info.breakEven):'');
     return '<div class="tsa-lots">'+s+'</div>';
   }
   function sellLotAdvice(info){
@@ -1274,6 +1299,9 @@
     const reason = [tabReason(s, info, sig), (state.tab === 'long' || state.tab === 'all') ? nextText(info) : '',
       estimate ? 'Estimate — value depends on level/stats.' : '',
       sig==='SELL' ? sellLotAdvice(info) : '',
+      sig==='SELL' && info.totalPl!=null ? 'Selling now nets '+fmtSignedMoney(info.totalPl)+' after 0.1% fee ('+fmtMoney(info.totalFee)+'); break-even $'+fmtPrice(info.breakEven)+'.' : '',
+      sig==='SELL' && info.totalPl==null && info.totalFee!=null ? 'Sell fee would be '+fmtMoney(info.totalFee)+' (0.1%).' : '',
+      feeBlockedSell(s, state.tab === 'all' ? 'long' : state.tab, info) ? 'Server says sell, but selling now nets '+fmtSignedMoney(info.totalPl)+' after 0.1% fee ('+fmtMoney(info.totalFee)+') — hold until break-even $'+fmtPrice(info.breakEven)+'.' : '',
       isMuted(s) ? 'Muted.' : ''].filter(Boolean).join(' ');
     return '<div class="tsa-card' + (isMuted(s) ? ' tsa-muted' : '') + '" data-tsa-open="' + esc(s.acronym || '') + '" title="Open ' + esc(s.acronym || '') + ' in the stock list">' +
       '<span class="tsa-badge tsa-b-' + sig.replace(/ /g, '') + '">' + esc(sig) + '</span>' +

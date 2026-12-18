@@ -4,6 +4,7 @@ Server-fed Torn stock signals by **Bad-R [2733604]**.
 
 - Benefit-block ROI, buy@/sell@, percentiles, long/swing/day signals, next-block planner
 - Holdings, lots and P/L stay in your browser; API key sent only to api.torn.com
+- P/L is net of Torn's 0.1% sell fee, with break-even sell price per lot; SELL only shows when selling is net profitable
 - Read-only advice — never trades
 - 7-day free trial on first use, then 1 Xanax = 15 days (launch: 1 Xanax = 30 days)
 - Send Xanax directly to Bad-R [2733604]; automated within a minute, bulk OK, no trade/parcels, no note needed
