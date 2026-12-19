@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.0.6
+// @version      1.0.7
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.0.6 — by Bad-R [2733604].
+ * Market Edge 1.0.7 — by Bad-R [2733604].
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
@@ -74,7 +74,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.0.6';
+  const VERSION = '1.0.7';
   const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
   const SERVER = 'https://market-edge.tailf7c1a7.ts.net';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
@@ -600,7 +600,13 @@
     }
     const eff = effectivePrice(stock);
     const price = eff.price;
-    const makeNext = (n, fullShares, fullCost, baseRoi) => {
+    // firstRoi is the FIRST block's ROI (stock.roi_year_pct): annual
+    // benefit / (req * price). Marginal ROI on the spend still
+    // required is therefore firstRoi * req / remaining — e.g. a
+    // third block (remaining = 4*req when unstarted) earns
+    // firstRoi/4, NOT firstRoi. (Server block rows already carry
+    // the halved roi; do not apply req/remaining to those.)
+    const makeNext = (n, fullShares, fullCost, firstRoi) => {
       if (!(fullShares > 0)) return null;
       const cumulative = (req && req > 0)
         ? req * (Math.pow(2, owned + 1) - 1) // cumulative target for next block
@@ -617,10 +623,8 @@
         partial,
         cost: price != null ? remaining * price
           : fullCost != null ? fullCost * remaining / fullShares : null,
-        // ROI on the spend still required; equals the server ROI when
-        // nothing of the block is owned yet.
-        roi: baseRoi != null ? baseRoi * fullShares / remaining : null,
-        baseRoi,
+        roi: (firstRoi != null && req > 0) ? firstRoi * req / remaining : null,
+        baseRoi: firstRoi,
       };
     };
     let next = null;
@@ -629,10 +633,10 @@
       if (row) {
         const increment = num(row.shares) != null ? num(row.shares)
           : (req && req > 0 ? req * Math.pow(2, owned) : null);
-        next = makeNext(Number(row.n) || owned + 1, increment, num(row.cost), num(row.roi_year_pct));
+        next = makeNext(Number(row.n) || owned + 1, increment, num(row.cost), num(stock.roi_year_pct));
       }
     } else if (nb && owned === 0) {
-      next = makeNext(1, num(nb.shares), num(nb.cost), num(nb.roi_year_pct));
+      next = makeNext(1, num(nb.shares), num(nb.cost), num(stock.roi_year_pct) != null ? num(stock.roi_year_pct) : num(nb.roi_year_pct));
     }
     const lots = (state.holdings[acr] && Array.isArray(state.holdings[acr].lots)) ? state.holdings[acr].lots : [];
     const lotRows = lots.map(l => {
@@ -1368,7 +1372,9 @@
         (info.shares > 0 ? ' · own ' + info.owned + ' blk' : '') +
         (isEstimate(s) ? ' · <span style="color:#e8c97a" title="' + esc(s.benefit_note || 'Estimated benefit — real value depends on your level/stats.') + '">⚠ estimate</span>' : '') +
         (info.progress && info.progress.doneShares>0 ? '<br>'+info.progress.pct.toFixed(0)+'% to block · '+fmtInt(info.next.remaining)+' left' : '') +
-        '<br>' + fmtMoney(info.next.cost) + ' remaining</span>' +
+        '<br>' + fmtMoney(info.next.cost) + ' remaining' +
+        (info.next.roi != null && state.payload && num(state.payload.bank_apr_pct) != null && info.next.roi < num(state.payload.bank_apr_pct)
+          ? '<br>below bank APR ' + num(state.payload.bank_apr_pct).toFixed(1) + '% (if bank not capped)' : '') + '</span>' +
         '<span class="tsa-num" style="color:#81c784;font-weight:700">' + fmtRoi(info.next.roi) + '/yr</span>' +
         '<span class="tsa-badge tsa-b-' + r.sig.replace(/ /g, '') + '" style="flex:none;width:auto;min-width:50px">' + esc(r.sig) + '</span>' +
         muteBtnHtml(s) + '</div>';
