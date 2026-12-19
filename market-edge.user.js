@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.0.9
+// @version      1.1.0
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.0.9 — by Bad-R [2733604].
+ * Market Edge 1.1.0 — by Bad-R [2733604].
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
@@ -75,7 +75,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.0.9';
+  const VERSION = '1.1.0';
   const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
   const SERVER = 'https://market-edge.tailf7c1a7.ts.net';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
@@ -95,6 +95,7 @@
     subscription: 'tsa_srv_subscription',
     pos: 'tsa_srv_panel_pos',
     device: 'tsa_srv_device_token',
+    bankFull: 'tsa_srv_bank_full',
   };
 
   // ---------- state ----------
@@ -121,6 +122,7 @@
     supersededStreak: 0,    // consecutive refreshes hit by session_superseded
     subscription: null,     // {status:trial|active|unlimited|expired, unlimited, expires_at, days_per_xanax, payee}
     locked: false,          // expired: payment instructions only, no signals
+    bankFull: false,        // user says bank is capped/full: bank APR no longer gates BUY NEXT badge
   };
   let panel = null;
   let bodyEl = null;
@@ -286,7 +288,7 @@
   }
 
   function authBanner(status, code) {
-    if (isSupersededCode(code)) return 'Another session is active — this session was superseded. Close Market Edge in other tabs/devices, then refresh.';
+    if (isSupersededCode(code)) return 'Another session is active — this session was superseded. Close duplicate Market Edge tabs on this device, then refresh.';
     if (/expired/i.test(code)) return 'Subscription expired (' + code + '). Extend it, then refresh.';
     if (status === 401) return 'Session not recognised (' + code + '). Check your Torn API key and try again.';
     return 'Access denied (' + code + ').';
@@ -303,7 +305,7 @@
       state.banner = { kind: 'warn', text: state.backoffKind === 'rate'
         ? 'Rate limited — retry after ' + when + '.'
         : state.backoffKind === 'superseded'
-          ? 'Another session is active — this session was superseded. Close the advisor in other tabs/devices; retry after ' + when + '.'
+          ? 'Another session is active — this session was superseded. Close duplicate advisor tabs on this device; retry after ' + when + '.'
           : 'Advisor server unreachable — retrying after ' + when + ' (backoff).' };
       render(); return;
     }
@@ -367,7 +369,7 @@
         if (supersededSeen) {
           state.supersededStreak++;
           state.banner = state.supersededStreak >= 2
-            ? { kind: 'warn', text: 'Another session appears active — this session keeps being superseded. Close the advisor in other tabs/devices so the sessions stop replacing each other.' }
+            ? { kind: 'warn', text: 'Another session appears active — this session keeps being superseded. Desktop + PDA can run together; close duplicate tabs on this device so its sessions stop replacing each other.' }
             : null;
         } else {
           state.supersededStreak = 0;
@@ -382,7 +384,7 @@
         if (supersededSeen) {
           state.supersededStreak++;
           if (state.supersededStreak >= 2) {
-            state.banner = { kind: 'warn', text: 'Another session appears active — this session keeps being superseded. Close the advisor in other tabs/devices so the sessions stop replacing each other.' };
+            state.banner = { kind: 'warn', text: 'Another session appears active — this session keeps being superseded. Desktop + PDA can run together; close duplicate tabs on this device so its sessions stop replacing each other.' };
           } else if (state.banner && state.banner.kind !== 'warn') state.banner = null;
         } else {
           state.supersededStreak = 0;
@@ -439,7 +441,7 @@
         state.banner = {
           kind: 'error', action: 'refresh',
           text: 'Another session is active — this session was superseded again. ' +
-            'Close the advisor in other tabs/devices, then refresh.' +
+            'Close duplicate advisor tabs on this device, then refresh.' +
             (state.payload ? ' Showing last data from ' + fmtTime(state.payload.generated_at) + '.' : ''),
         };
       } else if (e && /subscription_expired/.test(e.message || '')) {
@@ -711,13 +713,27 @@
     return rawSignal(stock, tab) === 'SELL' && info.shares > 0 &&
       info.netProfitable === false;
   }
+  function bankAprPct() {
+    return state.payload ? num(state.payload.bank_apr_pct) : null;
+  }
+  // The badge itself speaks: plain BUY NEXT only when the next block
+  // beats the bank (or the user marked the bank capped/full in
+  // Settings, making bank APR irrelevant at the margin). Below bank
+  // APR it reads BUY NEXT · BANK FIRST instead of a hard gate that
+  // would hide every next block until the bank fills.
+  function buyNextBadge(info) {
+    if (!info.next || info.next.roi == null || info.next.roi < 15) return null;
+    const apr = bankAprPct();
+    if (state.bankFull || apr == null || info.next.roi >= apr) return 'BUY NEXT';
+    return 'BUY NEXT · BANK FIRST';
+  }
   function displaySignal(stock, tab, info) {
     const sig = rawSignal(stock, tab);
     if (!sig) return '—';
     if (sig === 'SELL' && !(info.shares > 0)) return 'AVOID';
     if (feeBlockedSell(stock, tab, info)) return 'HOLD';
     if (tab === 'long' && sig === 'BUY' && info.owned >= 1) {
-      return (info.next && info.next.roi != null && info.next.roi >= 15) ? 'BUY NEXT' : 'HOLD';
+      return buyNextBadge(info) || 'HOLD';
     }
     return sig;
   }
@@ -786,6 +802,7 @@
     #tsa-panel .tsa-badge{display:inline-flex;align-items:center;justify-content:center;flex:0 0 66px;width:66px;min-height:19px;
       padding:2px 3px;border-radius:4px;font-size:9px;font-weight:700;line-height:1.1;white-space:normal;text-align:center;border:1px solid}
     #tsa-panel .tsa-b-BUY,#tsa-panel .tsa-b-BUYNEXT{background:rgba(76,175,80,.14);color:#81c784;border-color:rgba(76,175,80,.45)}
+    #tsa-panel .tsa-b-BUYNEXTBANKFIRST{background:rgba(255,193,7,.12);color:#e8c97a;border-color:rgba(255,193,7,.45);flex-basis:82px;width:82px;font-size:9px;line-height:1.25;text-align:center;padding:2px 3px}
     #tsa-panel .tsa-b-HOLD{background:rgba(255,193,7,.10);color:#e8c97a;border-color:rgba(255,193,7,.35)}
     #tsa-panel .tsa-b-SELL{background:rgba(244,67,54,.13);color:#ef9a9a;border-color:rgba(244,67,54,.45)}
     #tsa-panel .tsa-b-AVOID{background:#222;color:#888;border-color:#383838}
@@ -1060,6 +1077,10 @@
       await gmSet(K.apiKey, ''); await gmSet(K.apiSkipped, '');
       state.holdings = {}; state.livePrices = {}; state.livePricesAt = 0; state.setup = null;
       render();
+    } else if (act === 'toggle-bank-full') {
+      state.bankFull = !state.bankFull;
+      await gmSet(K.bankFull, state.bankFull ? '1' : '');
+      render();
     } else if (act === 'reset-pos') {
       await resetPanelPos();
     } else if (act === 'cancel-setup') {
@@ -1182,7 +1203,13 @@
       const muted = Array.from(state.ignored).sort();
       const estimateOpen = stocks.filter(s => isEstimate(s) && !isMuted(s));
       return '<div class="tsa-setup">' + subscriptionSettingsHtml() +
-        '<p><b>Settings — skipped / muted stocks</b></p>' +
+        '<p><b>Settings</b></p>' +
+        '<p>Bank capped / full? ' + (state.bankFull
+          ? 'On — BUY NEXT ignores bank APR.'
+          : 'Off — next blocks below bank APR read BUY NEXT · BANK FIRST.') + '</p>' +
+        '<button type="button" data-tsa="toggle-bank-full">' +
+        (state.bankFull ? 'Bank full: ON — tap to turn off' : 'Bank full: OFF — tap to turn on') + '</button>' +
+        '<p><b>Skipped / muted stocks</b></p>' +
         '<p>Muted stocks are hidden from Signals and Next Blocks, but stay ' +
         'visible (greyed) in the All tab. The list is stored only in this ' +
         'browser. Nothing is muted automatically.</p>' +
@@ -1249,7 +1276,7 @@
     if (flags.includes('insufficient_history')) return '<span class="tsa-tag">building history</span>';
     if (flags.includes('stretched') || (p365 != null && p365 > 80))
       return '<span class="tsa-tag tsa-zone-sell">stretched · p365 ' + Math.round(p365) + '</span>';
-    if (sig === 'BUY' || sig === 'BUY NEXT' || flags.includes('in_buy_zone'))
+    if (sig === 'BUY' || sig.startsWith('BUY NEXT') || flags.includes('in_buy_zone'))
       return '<span class="tsa-tag tsa-zone-buy">in buy zone</span>';
     if (sig === 'SELL' || sig === 'AVOID' || flags.includes('above_sell_zone'))
       return '<span class="tsa-tag tsa-zone-sell">above sell zone</span>';
@@ -1331,6 +1358,7 @@
       ? '<span class="tsa-owned" title="' + fmtInt(info.shares) + ' shares">' + info.owned + ' blk · ' + fmtShares(info.shares) + '</span>' : '';
     const estimate = isEstimate(s);
     const reason = [tabReason(s, info, sig), (state.tab === 'long' || state.tab === 'all') ? nextText(info) : '',
+      sig === 'BUY NEXT · BANK FIRST' ? 'Next block ROI is below bank APR ' + bankAprPct().toFixed(1) + '% — fill the bank first, unless it is already capped (Settings: Bank full).' : '',
       estimate ? 'Estimate — value depends on level/stats.' : '',
       sig==='SELL' ? sellLotAdvice(info) : '',
       sig==='SELL' && info.totalPl!=null ? 'Selling now nets '+fmtSignedMoney(info.totalPl)+' after 0.1% fee ('+fmtMoney(info.totalFee)+'); break-even $'+fmtPrice(info.breakEven)+'.' : '',
@@ -1338,7 +1366,7 @@
       feeBlockedSell(s, state.tab === 'all' ? 'long' : state.tab, info) ? 'Server says sell, but selling now nets '+fmtSignedMoney(info.totalPl)+' after 0.1% fee ('+fmtMoney(info.totalFee)+') — hold until break-even $'+fmtPrice(info.breakEven)+'.' : '',
       isMuted(s) ? 'Muted.' : ''].filter(Boolean).join(' ');
     return '<div class="tsa-card' + (isMuted(s) ? ' tsa-muted' : '') + '" data-tsa-open="' + esc(s.acronym || '') + '" title="Open ' + esc(s.acronym || '') + ' in the stock list">' +
-      '<span class="tsa-badge tsa-b-' + sig.replace(/ /g, '') + '">' + esc(sig) + '</span>' +
+      '<span class="tsa-badge tsa-b-' + sig.replace(/[^A-Z]/g, '') + '">' + esc(sig) + '</span>' +
       '<div class="tsa-main"><div class="tsa-line1"><span><span class="tsa-acr">' + esc(s.acronym || '?') + '</span>' + owned + '</span>' +
       '<span class="tsa-price" title="' + (info.priceLive ? 'Live Torn API price' : 'Server payload price (stale)') + '">$' + fmtPrice(info.price != null ? info.price : s.price) + (info.priceLive ? '' : ' ·stale') + '</span>' + muteBtnHtml(s) + '</div>' +
       '<div class="tsa-reason">' + esc(reason) + '</div>' + lotSummaryHtml(info) + progressHtml(info) +
@@ -1351,7 +1379,7 @@
   }
 
   function signalRowsHtml() {
-    const order = { BUY: 0, 'BUY NEXT': 0, HOLD: 1, AVOID: 2, SELL: 3, '—': 4 };
+    const order = { BUY: 0, 'BUY NEXT': 0, 'BUY NEXT · BANK FIRST': 0, HOLD: 1, AVOID: 2, SELL: 3, '—': 4 };
     const sigTab = state.tab === 'all' ? 'long' : state.tab;
     const rows = filteredRows().map(r => Object.assign(r, { sig: displaySignal(r.s, sigTab, r.info) }));
     const tie = (a, b) => {
@@ -1403,10 +1431,10 @@
         (isEstimate(s) ? ' · <span style="color:#e8c97a" title="' + esc(s.benefit_note || 'Estimated benefit — real value depends on your level/stats.') + '">⚠ estimate</span>' : '') +
         (info.progress && info.progress.doneShares>0 ? '<br>'+info.progress.pct.toFixed(0)+'% to block · '+fmtInt(info.next.remaining)+' left' : '') +
         '<br>' + fmtMoney(info.next.cost) + ' remaining' +
-        (info.next.roi != null && state.payload && num(state.payload.bank_apr_pct) != null && info.next.roi < num(state.payload.bank_apr_pct)
-          ? '<br>below bank APR ' + num(state.payload.bank_apr_pct).toFixed(1) + '% (if bank not capped)' : '') + '</span>' +
+        (!state.bankFull && info.next.roi != null && bankAprPct() != null && info.next.roi < bankAprPct()
+          ? '<br>bank first: below bank APR ' + bankAprPct().toFixed(1) + '% (mark bank full in Settings if capped)' : '') + '</span>' +
         '<span class="tsa-num" style="color:#81c784;font-weight:700">' + fmtRoi(info.next.roi) + '/yr</span>' +
-        '<span class="tsa-badge tsa-b-' + r.sig.replace(/ /g, '') + '" style="flex:none;width:auto;min-width:50px">' + esc(r.sig) + '</span>' +
+        '<span class="tsa-badge tsa-b-' + r.sig.replace(/[^A-Z]/g, '') + '" style="flex:none;width:auto;min-width:50px">' + esc(r.sig) + '</span>' +
         muteBtnHtml(s) + '</div>';
     };
     let html = '<div class="tsa-summary"><span class="tsa-count tsa-c-buy">Ready ' + ready.length + '</span>' +
@@ -1501,6 +1529,7 @@
     state.ignored = new Set((parseStored(await gmGet(K.ignored, null), []) || [])
       .map(a => String(a).trim().toUpperCase()).filter(Boolean));
     state.sort = (await gmGet(K.sort, 'signal')) || 'signal';
+    state.bankFull = String(await gmGet(K.bankFull, '') || '') === '1';
     state.payload = parseStored(await gmGet(K.payload, null), null);
     if (state.payload && !Array.isArray(state.payload.stocks)) state.payload = null;
     render(); // instant render from cache, refresh in background
