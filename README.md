@@ -6,7 +6,7 @@ Server-fed Torn stock signals by **Bad-R [2733604]**.
 - Holdings, lots and P/L stay in your browser; API key sent only to api.torn.com
 - P/L is net of Torn's 0.1% sell fee, with break-even sell price per lot; SELL only shows when selling is net profitable
 - Read-only advice — never trades
-- Next blocks below bank APR read **BUY NEXT · BANK FIRST**; bank-full is auto-detected on your device from your API key (balance never sent to the server; cap inferred — $2B, or $3B Oil Rig company cap when balance is over $2B — manual override in Settings; badge compares against your own bank APR incl. merits, read locally, falling back to the labelled base bank APR). Desktop + Torn PDA run concurrently (up to 3 devices)
+- Torn bank is one investment at a time: while yours is locked until maturity no new money can go in, so badges read plain **BUY NEXT** with a "bank locked until …" note. When unlocked, next blocks below the best offered bank term APR read **BUY NEXT · BANK FIRST** (best term across all durations, personal merit factor self-calibrated on your device, labelled base APR until calibrated; balance never sent to the server or stored; manual override in Settings). Desktop + Torn PDA run concurrently (up to 3 devices)
 - 7-day free trial on first use, then 1 Xanax = 15 days (launch: 1 Xanax = 30 days)
 - Send Xanax directly to Bad-R [2733604]; automated within a minute, bulk OK, no trade/parcels, no note needed
 
@@ -28,7 +28,7 @@ Landing page: `index.html` in this repo (enable GitHub Pages: Settings → Pages
 Updates are automatic via @updateURL. Trial starts on first use.
 
 ## Disclosure
-Connects to market-edge.tailf7c1a7.ts.net over HTTPS for signals. Sends only your Torn ID, script version and a random device token generated in your browser for trial/subscription tracking. No messages or codes, ever: sending Xanax is the only action, credited automatically by your Torn ID. Your API key is never sent to the server. Holdings/cash/trades and your bank balance never leave your browser (bank-full is computed locally).
+Connects to market-edge.tailf7c1a7.ts.net over HTTPS for signals. Sends only your Torn ID, script version and a random device token generated in your browser for trial/subscription tracking. No messages or codes, ever: sending Xanax is the only action, credited automatically by your Torn ID. Your API key is never sent to the server. Holdings/cash/trades and your bank balance never leave your browser (bank lock state is computed locally; balance is never stored).
 
 © Bad-R [2733604]. All rights reserved. Proprietary — no redistribution without permission.
 
