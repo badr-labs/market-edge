@@ -27,7 +27,7 @@ Landing page: `index.html` in this repo (enable GitHub Pages: Settings → Pages
 Updates are automatic via @updateURL. Trial starts on first use.
 
 ## Disclosure
-Connects to market-edge.tailf7c1a7.ts.net over HTTPS for signals. Sends only your Torn ID, script version and a random device token generated in your browser for trial/subscription tracking. Paid access and new devices verify once by sending a code as a Torn message title to Bad-R — your API key is never sent to the server. Holdings/cash/trades never leave your browser.
+Connects to market-edge.tailf7c1a7.ts.net over HTTPS for signals. Sends only your Torn ID, script version and a random device token generated in your browser for trial/subscription tracking. No messages or codes, ever: sending Xanax is the only action, credited automatically by your Torn ID. Your API key is never sent to the server. Holdings/cash/trades never leave your browser.
 
 © Bad-R [2733604]. All rights reserved. Proprietary — no redistribution without permission.
 

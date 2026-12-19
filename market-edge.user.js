@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.0.8
+// @version      1.0.9
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.0.8 — by Bad-R [2733604].
+ * Market Edge 1.0.9 — by Bad-R [2733604].
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
@@ -75,7 +75,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.0.8';
+  const VERSION = '1.0.9';
   const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
   const SERVER = 'https://market-edge.tailf7c1a7.ts.net';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
@@ -121,7 +121,6 @@
     supersededStreak: 0,    // consecutive refreshes hit by session_superseded
     subscription: null,     // {status:trial|active|unlimited|expired, unlimited, expires_at, days_per_xanax, payee}
     locked: false,          // expired: payment instructions only, no signals
-    verify: null,           // {code, expires_at, payee} device verification
   };
   let panel = null;
   let bodyEl = null;
@@ -278,17 +277,8 @@
         features: Array.isArray(res.json.features) ? res.json.features : [],
         subscription: res.json.subscription || null,
       };
-      state.verify = null;
       await gmSet(K.session, JSON.stringify(session));
       return session;
-    }
-    if (res.status === 403 && /verification_required/.test(serverErrorCode(res))) {
-      const vr = await xhr('POST', SERVER + '/v1/verify/start', {
-        headers: { 'Content-Type': 'application/json' },
-        data: JSON.stringify({ torn_user_id: who.id, device_token: await deviceToken() }),
-      });
-      if (vr.json && vr.json.verification) state.verify = vr.json.verification;
-      state.locked = false;
     }
     const err = new Error(serverErrorCode(res));
     err.status = res.status; err.res = res;
@@ -399,13 +389,25 @@
           state.banner = force ? { kind: 'info', text: 'Refreshed — server signals unchanged (generated ' + fmtTime(state.payload && state.payload.generated_at) + ', updates every 15 min).' }
             : (state.banner && state.banner.kind !== 'warn' ? null : state.banner);
         }
-      } else if (res.status === 403 && /verification_required/.test(serverErrorCode(res))) {
+      } else if (res.status === 403 && /device_not_bound|verification_required/.test(serverErrorCode(res))) {
+        // Device was evicted (newer devices bound): silently re-session
+        // (auto-binds this device) and retry once. No user action.
         await clearSession();
-        if (res.json && res.json.subscription) state.subscription = res.json.subscription;
-        // Force a session attempt, which starts the code challenge.
-        try { await getSession(true); } catch (e2) { /* state.verify set */ }
-        state.greyed = false; state.banner = null;
-        noteFailure('auth');
+        session = await getSession(true);
+        res = await xhr('GET', SERVER + '/v1/advisor', {
+          headers: { Authorization: 'Bearer ' + session.token },
+        });
+        if (res.status === 200 && res.json && Array.isArray(res.json.stocks)) {
+          state.payload = res.json; state.greyed = false; noteSuccess();
+          state.banner = null;
+          await gmSet(K.payload, JSON.stringify(res.json));
+          const et2 = headerValue(res.headers, 'ETag');
+          if (et2) await gmSet(K.etag, et2);
+        } else {
+          state.greyed = !!state.payload; noteFailure('auth');
+          state.banner = { kind: 'error', action: 'refresh',
+            text: authBanner(res.status, serverErrorCode(res)) };
+        }
       } else if (res.status === 403 && /subscription_expired/.test(serverErrorCode(res))) {
         await clearSession();
         if (res.json && res.json.subscription) state.subscription = res.json.subscription;
@@ -440,11 +442,6 @@
             'Close the advisor in other tabs/devices, then refresh.' +
             (state.payload ? ' Showing last data from ' + fmtTime(state.payload.generated_at) + '.' : ''),
         };
-      } else if (e && /verification_required/.test(e.message || '')) {
-        await clearSession();
-        state.greyed = false; state.locked = false;
-        noteFailure('auth');
-        state.banner = null; // verification panel shows code
       } else if (e && /subscription_expired/.test(e.message || '')) {
         await clearSession();
         state.locked = true; state.greyed = false;
@@ -1103,17 +1100,6 @@
     return d + ' days, ' + h + ' hours, ' + m + ' minutes';
   }
   function subscriptionHtml() {
-    if (state.verify && state.verify.code) {
-      const payee = state.verify.payee || { name: 'Bad-R', id: 2733604 };
-      return '<div class="tsa-setup"><p><b>Verify this device (one time).</b></p>' +
-        '<p>Send a Torn message to <b>' + esc(payee.name) + ' [' + esc(payee.id) + ']</b> ' +
-        'with this exact code as the message <b>title/subject</b>:</p>' +
-        '<p style="font-size:18px"><b>' + esc(state.verify.code) + '</b></p>' +
-        '<p>Body can be empty. This proves the Torn ID is yours without ' +
-        'sending your API key anywhere. Code expires in 30 minutes; ' +
-        'verification is automatic within a minute.</p>' +
-        '<button type="button" data-tsa="refresh">I sent it — check again</button></div>';
-    }
     const sub = state.subscription;
     if (!sub) return '';
     const payee = sub.payee || { name: 'Bad-R', id: 2733604 };
@@ -1481,7 +1467,7 @@
         (state.payload ? metaHtml() + (state.tab === 'next' ? nextBlockRowsHtml() : signalRowsHtml()) : '');
       return;
     }
-    if (state.verify || state.locked) { bodyEl.innerHTML = subscriptionHtml(); return; }
+    if (state.locked) { bodyEl.innerHTML = subscriptionHtml(); return; }
     if (!state.payload) {
       bodyEl.innerHTML = bannerHtml() +
         '<div class="tsa-empty">' + (state.loading ? 'Connecting to advisor server…' :
