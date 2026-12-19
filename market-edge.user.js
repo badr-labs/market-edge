@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.1.2
+// @version      1.1.3
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.1.1 — by Bad-R [2733604].
+ * Market Edge 1.1.3 — by Bad-R [2733604].
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
@@ -38,9 +38,10 @@
  * Market Edge script for everyone, including its author. Your Torn
  * API key is sent only to
  * api.torn.com. Your holdings, cash and trades never leave your
- * browser; holdings and your city-bank balance are read locally via
- * the Torn API (bank-full is computed on this device only; the
- * balance itself is never sent anywhere) and matched against the
+ * browser; holdings and your city-bank balance/interest rate are
+ * read locally via the Torn API (bank-full and your personal bank
+ * APR are computed/used on this device only; the balance itself is
+ * never sent anywhere) and matched against the
  * signals on this device only.
  * Local cache: the last server payload, your session token, your
  * skipped/muted stock list and your Torn API key are stored in
@@ -77,13 +78,13 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.1.2';
+  const VERSION = '1.1.3';
   const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
   const SERVER = 'https://market-edge.tailf7c1a7.ts.net';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
   const LIVE_PRICE_TTL_MS = 60_000; // live Torn prices cached 60s
   const BANK_TTL_MS = 5 * 60_000; // local bank-full check cached 5 min
-  const BANK_CAP = 2_000_000_000; // Torn city bank cap ($3B with Oil Rig: bankMode 'auto3')
+  const BANK_CAP = 2_000_000_000; // Torn city bank cap; $3B cap (Oil Rig company) inferred when balance > $2B
   const TORN_API_MIN_GAP_MS = 1_000; // pace Torn API calls (>=1s apart)
   const K = {
     version: 'tsa_srv_client_version',
@@ -100,8 +101,8 @@
     pos: 'tsa_srv_panel_pos',
     device: 'tsa_srv_device_token',
     bankFull: 'tsa_srv_bank_full', // legacy manual toggle (migrated to bankMode)
-    bankMode: 'tsa_srv_bank_mode', // auto | auto3 | full | notfull
-    bankDetected: 'tsa_srv_bank_detected', // {mode,full,at} boolean only, never balance
+    bankMode: 'tsa_srv_bank_mode', // auto (cap inferred) | full | notfull
+    bankDetected: 'tsa_srv_bank_detected', // {full,cap,apr,at} only, never balance
   };
 
   // ---------- state ----------
@@ -128,8 +129,10 @@
     supersededStreak: 0,    // consecutive refreshes hit by session_superseded
     subscription: null,     // {status:trial|active|unlimited|expired, unlimited, expires_at, days_per_xanax, payee}
     locked: false,          // expired: payment instructions only, no signals
-    bankMode: 'auto',       // auto ($2B cap) | auto3 ($3B Oil Rig cap) | full | notfull (manual overrides)
+    bankMode: 'auto',       // auto (cap inferred from balance) | full | notfull (manual overrides)
     bankDetectedFull: null, // true/false from local city-bank check; null = unknown yet
+    bankCapDetected: null,  // inferred cap: $2B, or $3B (Oil Rig company) when balance > $2B
+    bankAprPersonal: null,  // user's own city_bank.interest_rate APR % (incl. merits); local only
     bankCheckedAt: 0,       // epoch ms of last successful local bank check
   };
   let panel = null;
@@ -597,22 +600,29 @@
   }
 
   // Bank-full auto-detect, local only: v2/user/money (Limited) ->
-  // money.city_bank.amount (older shapes: bank_amount). Only the
-  // boolean full/not-full is kept, in memory on this device; the
+  // money.city_bank.amount + interest_rate (older shapes:
+  // bank_amount). Cap is inferred from the balance itself: over
+  // $2B can only mean the $3B cap (Oil Rig company), otherwise the
+  // $2B cap; full when amount >= inferred cap. No cap setting to
+  // get wrong. Only full/cap/APR are kept on this device; the
   // balance is never sent to the Market Edge server or stored.
-  function parseBankAmount(resp) {
+  function parseBankInfo(resp) {
     const m = resp && (resp.money || resp);
-    if (!m || typeof m !== 'object') return null;
+    if (!m || typeof m !== 'object') return { amount: null, apr: null };
     const candidates = [
       m.city_bank && m.city_bank.amount,
       m.bank_amount,
       m.city_bank_amount,
       resp && resp.bank_amount,
     ];
-    for (const c of candidates) { const n = num(c); if (n != null) return n; }
-    return null;
+    let amount = null;
+    for (const c of candidates) { const n = num(c); if (n != null) { amount = n; break; } }
+    const rate = num(m.city_bank && m.city_bank.interest_rate);
+    return { amount, apr: rate != null && rate > 0 ? rate : null };
   }
-  function bankCap() { return state.bankMode === 'auto3' ? 3_000_000_000 : BANK_CAP; }
+  function inferredBankCap(amount) {
+    return amount > BANK_CAP ? 3_000_000_000 : BANK_CAP;
+  }
   function bankIsFull() {
     if (state.bankMode === 'full') return true;
     if (state.bankMode === 'notfull') return false;
@@ -622,16 +632,22 @@
     if (!force && state.bankCheckedAt && Date.now() - state.bankCheckedAt < BANK_TTL_MS) return;
     try {
       const res = await tornXhr('https://api.torn.com/v2/user/money?key=' + encodeURIComponent(apiKey));
-      const amount = res.json && !res.json.error ? parseBankAmount(res.json) : null;
-      if (amount != null) {
-        state.bankDetectedFull = amount >= bankCap();
+      const info = res.json && !res.json.error ? parseBankInfo(res.json) : { amount: null, apr: null };
+      if (info.amount != null || info.apr != null) {
+        if (info.amount != null) {
+          state.bankCapDetected = inferredBankCap(info.amount);
+          state.bankDetectedFull = info.amount >= state.bankCapDetected;
+        }
+        if (info.apr != null) state.bankAprPersonal = info.apr;
         state.bankCheckedAt = Date.now();
-        // Persist boolean only (never balance), keyed by mode so a
-        // cap switch can't reuse the wrong cap's result. Restored at
+        // Persist full/cap/APR only (never balance). Restored at
         // init so cached render doesn't flash BANK FIRST.
-        await gmSet(K.bankDetected, JSON.stringify({ mode: state.bankMode, full: state.bankDetectedFull, at: state.bankCheckedAt }));
+        await gmSet(K.bankDetected, JSON.stringify({
+          full: state.bankDetectedFull, cap: state.bankCapDetected,
+          apr: state.bankAprPersonal, at: state.bankCheckedAt,
+        }));
       }
-      // On failure keep the previous boolean (or unknown -> BANK FIRST).
+      // On failure keep the previous detection (or unknown -> BANK FIRST).
     } catch (e) { /* keep previous detection */ }
   }
 
@@ -761,8 +777,20 @@
     return rawSignal(stock, tab) === 'SELL' && info.shares > 0 &&
       info.netProfitable === false;
   }
+  // Badge/footer compare against the user's own bank APR
+  // (city_bank.interest_rate, merits included, read locally) when
+  // known; otherwise the server's base bank APR, labelled as base
+  // so the two are never confused.
   function bankAprPct() {
+    if (state.bankAprPersonal != null) return state.bankAprPersonal;
     return state.payload ? num(state.payload.bank_apr_pct) : null;
+  }
+  function bankAprLabel() {
+    const apr = bankAprPct();
+    if (apr == null) return null;
+    return (state.bankAprPersonal != null
+      ? 'your bank APR ' + apr.toFixed(1) + '% (incl. merits)'
+      : 'base bank APR ' + apr.toFixed(1) + '%');
   }
   // The badge itself speaks: plain BUY NEXT only when the next block
   // beats the bank (or the bank is detected capped/full locally, or
@@ -1128,15 +1156,17 @@
     } else if (act === 'clear-api') {
       await gmSet(K.apiKey, ''); await gmSet(K.apiSkipped, '');
       state.holdings = {}; state.livePrices = {}; state.livePricesAt = 0;
-      state.bankDetectedFull = null; state.bankCheckedAt = 0; await gmSet(K.bankDetected, ''); state.setup = null;
+      state.bankDetectedFull = null; state.bankCapDetected = null; state.bankAprPersonal = null; state.bankCheckedAt = 0; await gmSet(K.bankDetected, ''); state.setup = null;
       render();
     } else if (act === 'bank-mode') {
       const mode = btn.getAttribute('data-tsa-mode');
-      if (['auto', 'auto3', 'full', 'notfull'].includes(mode)) {
+      if (['auto', 'full', 'notfull'].includes(mode)) {
         state.bankMode = mode;
         await gmSet(K.bankMode, mode);
         await gmSet(K.bankFull, '');
-        state.bankCheckedAt = 0; state.bankDetectedFull = null; await gmSet(K.bankDetected, ''); // re-detect against new cap; don't reuse old cap boolean
+        // Cap is inferred from the balance, so the stored detection
+        // stays valid across mode switches; just re-check fresh.
+        state.bankCheckedAt = 0;
         render();
         refresh(true);
       }
@@ -1269,10 +1299,15 @@
         (state.bankMode === 'full' ? 'forced full (override)'
           : state.bankMode === 'notfull' ? 'forced not full (override)'
           : state.bankDetectedFull == null ? 'not checked yet'
-          : state.bankDetectedFull ? 'bank full (detected)' : 'bank not full (detected)') +
-        '</b>. When full, BUY NEXT ignores bank APR; otherwise next ' +
-        'blocks below bank APR read BUY NEXT · BANK FIRST.</p>' +
-        [['auto', 'Auto ($2B cap)'], ['auto3', 'Auto — Oil Rig ($3B cap)'],
+          : (state.bankDetectedFull ? 'bank full (detected' : 'bank not full (detected') +
+            (state.bankCapDetected ? ', ' + (state.bankCapDetected >= 3_000_000_000
+              ? '$3B cap — Oil Rig company' : '$2B cap') : '') + ')') +
+        '</b>. The cap is inferred from your balance ($3B Oil Rig ' +
+        'company cap when over $2B, otherwise $2B). When full, BUY ' +
+        'NEXT ignores bank APR; otherwise next blocks below ' +
+        (bankAprLabel() || 'bank APR') +
+        ' read BUY NEXT · BANK FIRST.</p>' +
+        [['auto', 'Auto (cap inferred)'],
          ['full', 'Force full'], ['notfull', 'Force not full']]
           .map(([mode, label]) => '<button type="button" data-tsa="bank-mode" data-tsa-mode="' + mode + '"' +
             (state.bankMode === mode ? '' : ' class="tsa-ghost"') + '>' +
@@ -1309,7 +1344,7 @@
     if (num(p.data_age_minutes) != null) bits.push('data ' + Math.round(num(p.data_age_minutes)) + ' min old');
     if (p.confidence) bits.push('confidence ' + p.confidence);
     if (p.tier) bits.push(p.tier);
-    if (num(p.bank_apr_pct) != null) bits.push('bank APR ' + num(p.bank_apr_pct).toFixed(1) + '%');
+    if (bankAprLabel()) bits.push(bankAprLabel());
     const valuesAt = fmtDateTime(p.values_updated_at);
     bits.push(valuesAt
       ? 'item/bank values ' + valuesAt + (p.values_stale ? ' (stale — refresh failed, showing last good)' : '')
@@ -1426,7 +1461,7 @@
       ? '<span class="tsa-owned" title="' + fmtInt(info.shares) + ' shares">' + info.owned + ' blk · ' + fmtShares(info.shares) + '</span>' : '';
     const estimate = isEstimate(s);
     const reason = [tabReason(s, info, sig), (state.tab === 'long' || state.tab === 'all') ? nextText(info) : '',
-      sig === 'BUY NEXT · BANK FIRST' ? 'Next block ROI is below bank APR ' + bankAprPct().toFixed(1) + '% — fill the bank first (bank-full is auto-detected locally; override in Settings).' : '',
+      sig === 'BUY NEXT · BANK FIRST' ? 'Next block ROI is below ' + bankAprLabel() + ' — fill the bank first (bank-full is auto-detected locally; override in Settings).' : '',
       estimate ? 'Estimate — value depends on level/stats.' : '',
       sig==='SELL' ? sellLotAdvice(info) : '',
       sig==='SELL' && info.totalPl!=null ? 'Selling now nets '+fmtSignedMoney(info.totalPl)+' after 0.1% fee ('+fmtMoney(info.totalFee)+'); break-even $'+fmtPrice(info.breakEven)+'.' : '',
@@ -1508,7 +1543,7 @@
       (state.ignored.size ? '<span class="tsa-count tsa-c-muted" data-tsa="settings" title="Manage muted stocks">Muted ' + state.ignored.size + ' ⚙</span>' : '') +
       '</div>' +
       (!bankIsFull() && bankAprPct() != null
-        ? '<div class="tsa-banknote">Bank APR ' + bankAprPct().toFixed(1) + '% — BUY NEXT · BANK FIRST means the next block is below bank APR; fill the bank first. Bank-full is auto-detected on this device (override in Settings).</div>' : '') +
+        ? '<div class="tsa-banknote">' + esc(bankAprLabel().replace(/^./, c => c.toUpperCase())) + ' — BUY NEXT · BANK FIRST means the next block is below that APR; fill the bank first. Bank-full is auto-detected on this device (override in Settings).</div>' : '') +
       '<div class="tsa-nb-head"><span>Stock</span><span>Next block</span><span class="tsa-num">ROI/yr</span><span>Signal</span><span></span></div>';
     html += '<div class="tsa-group">Next best blocks — not stretched</div>' + ready.map(rowHtml).join('');
     if (wait.length) html += '<div class="tsa-group">Stretched — high ROI, wait for dip</div>' + wait.map((r, i) => rowHtml(r, ready.length + i)).join('');
@@ -1598,14 +1633,18 @@
       .map(a => String(a).trim().toUpperCase()).filter(Boolean));
     state.sort = (await gmGet(K.sort, 'signal')) || 'signal';
     state.bankMode = String(await gmGet(K.bankMode, '') || '');
-    if (!['auto', 'auto3', 'full', 'notfull'].includes(state.bankMode)) {
+    if (state.bankMode === 'auto3') state.bankMode = 'auto'; // cap now inferred, no $3B setting
+    if (!['auto', 'full', 'notfull'].includes(state.bankMode)) {
       // Migrate the old manual toggle: ON meant the user said capped.
       state.bankMode = String(await gmGet(K.bankFull, '') || '') === '1' ? 'full' : 'auto';
-      await gmSet(K.bankMode, state.bankMode);
     }
+    await gmSet(K.bankMode, state.bankMode);
     const bd = parseStored(await gmGet(K.bankDetected, null), null);
-    if (bd && bd.mode === state.bankMode && typeof bd.full === 'boolean') {
+    if (bd && typeof bd.full === 'boolean') {
       state.bankDetectedFull = bd.full; state.bankCheckedAt = Number(bd.at) || 0;
+      state.bankCapDetected = num(bd.cap);
+      const apr = num(bd.apr);
+      state.bankAprPersonal = apr != null && apr > 0 ? apr : null;
     }
     state.payload = parseStored(await gmGet(K.payload, null), null);
     if (state.payload && !Array.isArray(state.payload.stocks)) state.payload = null;

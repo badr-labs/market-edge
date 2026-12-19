@@ -6,7 +6,7 @@ Server-fed Torn stock signals by **Bad-R [2733604]**.
 - Holdings, lots and P/L stay in your browser; API key sent only to api.torn.com
 - P/L is net of Torn's 0.1% sell fee, with break-even sell price per lot; SELL only shows when selling is net profitable
 - Read-only advice — never trades
-- Next blocks below bank APR read **BUY NEXT · BANK FIRST**; bank-full is auto-detected on your device from your API key (balance never sent to the server; $2B cap, $3B Oil Rig / manual override in Settings). Desktop + Torn PDA run concurrently (up to 3 devices)
+- Next blocks below bank APR read **BUY NEXT · BANK FIRST**; bank-full is auto-detected on your device from your API key (balance never sent to the server; cap inferred — $2B, or $3B Oil Rig company cap when balance is over $2B — manual override in Settings; badge compares against your own bank APR incl. merits, read locally, falling back to the labelled base bank APR). Desktop + Torn PDA run concurrently (up to 3 devices)
 - 7-day free trial on first use, then 1 Xanax = 15 days (launch: 1 Xanax = 30 days)
 - Send Xanax directly to Bad-R [2733604]; automated within a minute, bulk OK, no trade/parcels, no note needed
 
