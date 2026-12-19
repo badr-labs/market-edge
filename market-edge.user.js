@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.1.1
+// @version      1.1.2
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -77,7 +77,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.1.1';
+  const VERSION = '1.1.2';
   const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
   const SERVER = 'https://market-edge.tailf7c1a7.ts.net';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
@@ -101,6 +101,7 @@
     device: 'tsa_srv_device_token',
     bankFull: 'tsa_srv_bank_full', // legacy manual toggle (migrated to bankMode)
     bankMode: 'tsa_srv_bank_mode', // auto | auto3 | full | notfull
+    bankDetected: 'tsa_srv_bank_detected', // {mode,full,at} boolean only, never balance
   };
 
   // ---------- state ----------
@@ -625,6 +626,10 @@
       if (amount != null) {
         state.bankDetectedFull = amount >= bankCap();
         state.bankCheckedAt = Date.now();
+        // Persist boolean only (never balance), keyed by mode so a
+        // cap switch can't reuse the wrong cap's result. Restored at
+        // init so cached render doesn't flash BANK FIRST.
+        await gmSet(K.bankDetected, JSON.stringify({ mode: state.bankMode, full: state.bankDetectedFull, at: state.bankCheckedAt }));
       }
       // On failure keep the previous boolean (or unknown -> BANK FIRST).
     } catch (e) { /* keep previous detection */ }
@@ -1123,7 +1128,7 @@
     } else if (act === 'clear-api') {
       await gmSet(K.apiKey, ''); await gmSet(K.apiSkipped, '');
       state.holdings = {}; state.livePrices = {}; state.livePricesAt = 0;
-      state.bankDetectedFull = null; state.bankCheckedAt = 0; state.setup = null;
+      state.bankDetectedFull = null; state.bankCheckedAt = 0; await gmSet(K.bankDetected, ''); state.setup = null;
       render();
     } else if (act === 'bank-mode') {
       const mode = btn.getAttribute('data-tsa-mode');
@@ -1131,7 +1136,7 @@
         state.bankMode = mode;
         await gmSet(K.bankMode, mode);
         await gmSet(K.bankFull, '');
-        state.bankCheckedAt = 0; // re-detect against the new cap on refresh
+        state.bankCheckedAt = 0; state.bankDetectedFull = null; await gmSet(K.bankDetected, ''); // re-detect against new cap; don't reuse old cap boolean
         render();
         refresh(true);
       }
@@ -1597,6 +1602,10 @@
       // Migrate the old manual toggle: ON meant the user said capped.
       state.bankMode = String(await gmGet(K.bankFull, '') || '') === '1' ? 'full' : 'auto';
       await gmSet(K.bankMode, state.bankMode);
+    }
+    const bd = parseStored(await gmGet(K.bankDetected, null), null);
+    if (bd && bd.mode === state.bankMode && typeof bd.full === 'boolean') {
+      state.bankDetectedFull = bd.full; state.bankCheckedAt = Number(bd.at) || 0;
     }
     state.payload = parseStored(await gmGet(K.payload, null), null);
     if (state.payload && !Array.isArray(state.payload.stocks)) state.payload = null;
