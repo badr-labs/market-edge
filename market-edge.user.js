@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.0.7
+// @version      1.0.8
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.0.7 — by Bad-R [2733604].
+ * Market Edge 1.0.8 — by Bad-R [2733604].
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
@@ -32,7 +32,8 @@
  *
  * Disclosure: This script connects to a private advisor server at
  * market-edge.tailf7c1a7.ts.net over HTTPS to fetch stock signals. It sends
- * only your Torn ID and script version (ID auto-grabbed via your
+ * only your Torn ID, script version and a random device token
+ * generated in your browser (ID auto-grabbed via your
  * API key from api.torn.com, for trial/subscription tracking). This is the single
  * Market Edge script for everyone, including its author. Your Torn
  * API key is sent only to
@@ -74,7 +75,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.0.7';
+  const VERSION = '1.0.8';
   const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
   const SERVER = 'https://market-edge.tailf7c1a7.ts.net';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
@@ -93,6 +94,7 @@
     uid: 'tsa_srv_torn_id',
     subscription: 'tsa_srv_subscription',
     pos: 'tsa_srv_panel_pos',
+    device: 'tsa_srv_device_token',
   };
 
   // ---------- state ----------
@@ -119,6 +121,7 @@
     supersededStreak: 0,    // consecutive refreshes hit by session_superseded
     subscription: null,     // {status:trial|active|unlimited|expired, unlimited, expires_at, days_per_xanax, payee}
     locked: false,          // expired: payment instructions only, no signals
+    verify: null,           // {code, expires_at, payee} device verification
   };
   let panel = null;
   let bodyEl = null;
@@ -238,6 +241,15 @@
     } catch (e) { /* fall back to cached id */ }
     return cached ? { id: cached } : null;
   }
+  async function deviceToken() {
+    let t = String(await gmGet(K.device, '') || '');
+    if (t.length >= 32) return t;
+    const bytes = new Uint8Array(32);
+    (window.crypto || crypto).getRandomValues(bytes);
+    t = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+    await gmSet(K.device, t);
+    return t;
+  }
   async function getSession(forceNew) {
     if (!forceNew) {
       const cached = parseStored(await gmGet(K.session, null), null);
@@ -251,7 +263,7 @@
     if (!who) { const e = new Error('api_key_needed'); e.status = 400; throw e; }
     const res = await xhr('POST', SERVER + '/v1/session', {
       headers: { 'Content-Type': 'application/json' },
-      data: JSON.stringify({ torn_user_id: who.id, client_version: VERSION }),
+      data: JSON.stringify({ torn_user_id: who.id, client_version: VERSION, device_token: await deviceToken() }),
     });
     if (res.json && res.json.subscription) {
       state.subscription = res.json.subscription;
@@ -266,8 +278,17 @@
         features: Array.isArray(res.json.features) ? res.json.features : [],
         subscription: res.json.subscription || null,
       };
+      state.verify = null;
       await gmSet(K.session, JSON.stringify(session));
       return session;
+    }
+    if (res.status === 403 && /verification_required/.test(serverErrorCode(res))) {
+      const vr = await xhr('POST', SERVER + '/v1/verify/start', {
+        headers: { 'Content-Type': 'application/json' },
+        data: JSON.stringify({ torn_user_id: who.id, device_token: await deviceToken() }),
+      });
+      if (vr.json && vr.json.verification) state.verify = vr.json.verification;
+      state.locked = false;
     }
     const err = new Error(serverErrorCode(res));
     err.status = res.status; err.res = res;
@@ -378,6 +399,13 @@
           state.banner = force ? { kind: 'info', text: 'Refreshed — server signals unchanged (generated ' + fmtTime(state.payload && state.payload.generated_at) + ', updates every 15 min).' }
             : (state.banner && state.banner.kind !== 'warn' ? null : state.banner);
         }
+      } else if (res.status === 403 && /verification_required/.test(serverErrorCode(res))) {
+        await clearSession();
+        if (res.json && res.json.subscription) state.subscription = res.json.subscription;
+        // Force a session attempt, which starts the code challenge.
+        try { await getSession(true); } catch (e2) { /* state.verify set */ }
+        state.greyed = false; state.banner = null;
+        noteFailure('auth');
       } else if (res.status === 403 && /subscription_expired/.test(serverErrorCode(res))) {
         await clearSession();
         if (res.json && res.json.subscription) state.subscription = res.json.subscription;
@@ -412,6 +440,11 @@
             'Close the advisor in other tabs/devices, then refresh.' +
             (state.payload ? ' Showing last data from ' + fmtTime(state.payload.generated_at) + '.' : ''),
         };
+      } else if (e && /verification_required/.test(e.message || '')) {
+        await clearSession();
+        state.greyed = false; state.locked = false;
+        noteFailure('auth');
+        state.banner = null; // verification panel shows code
       } else if (e && /subscription_expired/.test(e.message || '')) {
         await clearSession();
         state.locked = true; state.greyed = false;
@@ -1070,6 +1103,17 @@
     return d + ' days, ' + h + ' hours, ' + m + ' minutes';
   }
   function subscriptionHtml() {
+    if (state.verify && state.verify.code) {
+      const payee = state.verify.payee || { name: 'Bad-R', id: 2733604 };
+      return '<div class="tsa-setup"><p><b>Verify this device (one time).</b></p>' +
+        '<p>Send a Torn message to <b>' + esc(payee.name) + ' [' + esc(payee.id) + ']</b> ' +
+        'with this exact code as the message <b>title/subject</b>:</p>' +
+        '<p style="font-size:18px"><b>' + esc(state.verify.code) + '</b></p>' +
+        '<p>Body can be empty. This proves the Torn ID is yours without ' +
+        'sending your API key anywhere. Code expires in 30 minutes; ' +
+        'verification is automatic within a minute.</p>' +
+        '<button type="button" data-tsa="refresh">I sent it — check again</button></div>';
+    }
     const sub = state.subscription;
     if (!sub) return '';
     const payee = sub.payee || { name: 'Bad-R', id: 2733604 };
@@ -1437,7 +1481,7 @@
         (state.payload ? metaHtml() + (state.tab === 'next' ? nextBlockRowsHtml() : signalRowsHtml()) : '');
       return;
     }
-    if (state.locked) { bodyEl.innerHTML = subscriptionHtml(); return; }
+    if (state.verify || state.locked) { bodyEl.innerHTML = subscriptionHtml(); return; }
     if (!state.payload) {
       bodyEl.innerHTML = bannerHtml() +
         '<div class="tsa-empty">' + (state.loading ? 'Connecting to advisor server…' :
