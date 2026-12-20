@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.2.1
+// @version      1.2.2
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.2.1 — by Bad-R [2733604].
+ * Market Edge 1.2.2 — by Bad-R [2733604].
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
@@ -79,7 +79,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.2.1';
+  const VERSION = '1.2.2';
   const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
   const SERVER = 'https://market-edge.tailf7c1a7.ts.net';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
@@ -98,6 +98,7 @@
     tab: 'tsa_srv_tab',
     sort: 'tsa_srv_sort',
     sigFilter: 'tsa_srv_signal_filter',
+    nextFilter: 'tsa_srv_next_filter',
     ignored: 'tsa_srv_ignored_stocks',
     uid: 'tsa_srv_torn_id',
     subscription: 'tsa_srv_subscription',
@@ -121,6 +122,7 @@
     ignored: new Set(),     // acronyms skipped/muted locally (GM-persisted)
     sort: 'signal',         // signal | roi
     sigFilter: '',          // '' = all signals; else BUY | HOLD | SELL/AVOID group (GM-persisted)
+    nextFilter: '',         // '' = all next blocks; else ready | wait (GM-persisted, own key)
     query: '',
     banner: null,           // { kind: 'info'|'warn'|'error', text, action? }
     greyed: false,          // auth failure: keep last payload visible, greyed
@@ -1195,7 +1197,7 @@
         '<div class="tsa-controls">' +
         '<input type="search" data-tsa-search placeholder="Filter stocks…" autocomplete="off">' +
         '<select data-tsa-sort title="Sort by">' +
-        '<option value="signal">Sort: signal</option>' +
+        '<option value="signal">Sort: Signal</option>' +
         '<option value="roi">Sort: ROI</option></select></div>' +
         '<div class="tsa-body"></div>' +
         '<div class="tsa-foot"><span>Read-only advice — never trades. Holdings stay in your browser.</span><span class="tsa-foot-sub"></span></div>';
@@ -1232,6 +1234,13 @@
       const v = sigEl.getAttribute('data-tsa-sigfilter');
       state.sigFilter = (v === '' || state.sigFilter === v) ? '' : v;
       await gmSet(K.sigFilter, state.sigFilter);
+      render(); return;
+    }
+    const nextEl = e.target.closest('[data-tsa-nextfilter]');
+    if (nextEl) {
+      const v = nextEl.getAttribute('data-tsa-nextfilter');
+      state.nextFilter = (v === '' || state.nextFilter === v) ? '' : v;
+      await gmSet(K.nextFilter, state.nextFilter);
       render(); return;
     }
     const muteEl = e.target.closest('[data-tsa-mute]');
@@ -1617,11 +1626,10 @@
     const groups = ['BUY', 'HOLD', 'SELL/AVOID'];
     const counts = {};
     groups.forEach(g => { counts[g] = rows.filter(r => inGroup(r.sig, g)).length; });
-    const label = state.tab === 'long' ? 'Long-term' : state.tab === 'swing' ? 'Swing (30d)' : state.tab === 'all' ? 'All (long)' : 'Day';
     const sigClass = g => g === 'BUY' ? 'tsa-c-buy' : g === 'HOLD' ? 'tsa-c-hold' : 'tsa-c-sell';
     let html = '<div class="tsa-summary">' +
       '<button type="button" class="tsa-count' + (!state.sigFilter ? ' tsa-filter-on' : '') +
-        '" data-tsa-sigfilter="" title="Show all signals">' + label + ' ALL ' + rows.length + '</button>' +
+        '" data-tsa-sigfilter="" title="Show all signals">ALL ' + rows.length + '</button>' +
       groups.map(g => '<button type="button" class="tsa-count ' + sigClass(g) +
         (state.sigFilter === g ? ' tsa-filter-on' : '') + '" data-tsa-sigfilter="' + esc(g) +
         '" title="Show only ' + esc(g) + ' (click again to clear)">' + esc(g) + ' ' + counts[g] + '</button>').join('') +
@@ -1666,8 +1674,11 @@
         '<span class="tsa-badge tsa-b-' + r.sig.replace(/[^A-Z]/g, '') + '" style="flex:none;width:100%;min-width:0;box-sizing:border-box">' + esc(r.sig) + '</span>' +
         muteBtnHtml(s) + '</div>';
     };
-    let html = '<div class="tsa-summary"><span class="tsa-count tsa-c-buy">Ready ' + ready.length + '</span>' +
-      '<span class="tsa-count tsa-c-sell">Wait for dip ' + wait.length + '</span>' +
+    let html = '<div class="tsa-summary">' +
+      '<button type="button" class="tsa-count tsa-c-buy' + (state.nextFilter === 'ready' ? ' tsa-filter-on' : '') +
+        '" data-tsa-nextfilter="ready" title="Show only ready next blocks (click again to clear)">Ready ' + ready.length + '</button>' +
+      '<button type="button" class="tsa-count tsa-c-sell' + (state.nextFilter === 'wait' ? ' tsa-filter-on' : '') +
+        '" data-tsa-nextfilter="wait" title="Show only stretched, wait-for-dip next blocks (click again to clear)">Wait for dip ' + wait.length + '</button>' +
       (state.ignored.size ? '<span class="tsa-count tsa-c-muted" data-tsa="settings" title="Manage muted stocks">Muted ' + state.ignored.size + ' ⚙</span>' : '') +
       '</div>' +
       (bankAprLabel()
@@ -1675,8 +1686,14 @@
           ? ' — plain BUY NEXT: new cash cannot go into the bank until maturity, so bank APR is not compared.'
           : ' — BUY NEXT · BANK FIRST means the next block is below that APR; fill the bank first.') + ' Bank lock is auto-detected on this device (override in Settings).</div>' : '') +
       '<div class="tsa-nb-head"><span>Stock</span><span>Next block</span><span class="tsa-num">ROI/yr</span><span>Signal</span><span></span></div>';
-    html += '<div class="tsa-group">Next best blocks — not stretched</div>' + ready.map(rowHtml).join('');
-    if (wait.length) html += '<div class="tsa-group">Stretched — high ROI, wait for dip</div>' + wait.map((r, i) => rowHtml(r, ready.length + i)).join('');
+    const showReady = state.nextFilter !== 'wait';
+    const showWait = state.nextFilter !== 'ready';
+    if (showReady && ready.length) html += '<div class="tsa-group">Next best blocks — not stretched</div>' + ready.map(rowHtml).join('');
+    if (showWait && wait.length) html += '<div class="tsa-group">Stretched — high ROI, wait for dip</div>' +
+      wait.map((r, i) => rowHtml(r, state.nextFilter === 'wait' ? i : ready.length + i)).join('');
+    if ((state.nextFilter === 'ready' && !ready.length) || (state.nextFilter === 'wait' && !wait.length))
+      html += '<div class="tsa-empty">No next blocks in this group. Click the ' +
+        (state.nextFilter === 'ready' ? 'Ready' : 'Wait for dip') + ' label again to clear.</div>';
     return html;
   }
 
@@ -1767,6 +1784,8 @@
     if (state.sigFilter.startsWith('BUY')) state.sigFilter = 'BUY';
     else if (state.sigFilter === 'SELL' || state.sigFilter === 'AVOID') state.sigFilter = 'SELL/AVOID';
     if (!['BUY', 'HOLD', 'SELL/AVOID'].includes(state.sigFilter)) state.sigFilter = '';
+    state.nextFilter = String(await gmGet(K.nextFilter, '') || '');
+    if (!['ready', 'wait'].includes(state.nextFilter)) state.nextFilter = '';
     state.bankMode = String(await gmGet(K.bankMode, '') || '');
     // Migrate old modes: full/auto3 meant "ignore bank APR" -> locked;
     // notfull -> unlocked.
