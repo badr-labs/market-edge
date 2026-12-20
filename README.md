@@ -2,7 +2,7 @@
 
 Server-fed Torn stock signals by **Bad-R [2733604]**.
 
-- v1.2.0: signal labels (BUY / BUY NEXT / HOLD / SELL / AVOID) are clickable filters with counts; click again or ALL to clear, choice persists after refresh
+- v1.2.1: the BUY / HOLD / SELL/AVOID summary labels are clickable filters with counts (BUY covers BUY NEXT too); click again or ALL to clear, choice persists after refresh
 - Benefit-block ROI, buy@/sell@, percentiles, long/swing/day signals, next-block planner
 - Holdings, lots and P/L stay in your browser; API key sent only to api.torn.com
 - P/L is net of Torn's 0.1% sell fee, with break-even sell price per lot; SELL only shows when selling is net profitable
