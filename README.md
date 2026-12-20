@@ -2,6 +2,7 @@
 
 Server-fed Torn stock signals by **Bad-R [2733604]**.
 
+- v1.3.0: locked bank rate shown as information only (badges stay plain BUY NEXT while locked); at maturity the Next tab compares the best ready next block against the best bank APR available then
 - v1.2.2: Next-tab Ready / Wait for dip labels are clickable filters too (own persisted choice, click again to clear); ALL pill is just "ALL" + count so the pill row stays on one line; sort reads "Sort: Signal"
 - v1.2.1: the BUY / HOLD / SELL/AVOID summary labels are clickable filters with counts (BUY covers BUY NEXT too); click again or ALL to clear, choice persists after refresh
 - Benefit-block ROI, buy@/sell@, percentiles, long/swing/day signals, next-block planner

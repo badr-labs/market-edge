@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.2.2
+// @version      1.3.0
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.2.2 — by Bad-R [2733604].
+ * Market Edge 1.3.0 — by Bad-R [2733604].
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
@@ -79,7 +79,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.2.2';
+  const VERSION = '1.3.0';
   const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
   const SERVER = 'https://market-edge.tailf7c1a7.ts.net';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
@@ -140,6 +140,7 @@
     bankMode: 'auto',       // auto | locked | unlocked (manual overrides)
     bankLocked: null,       // true = active investment, no new money can go in; null = unknown
     bankUntil: null,        // maturity epoch seconds when locked
+    bankLockedRate: null,   // locked investment APR %, info only, never compared
     bankFactor: null,       // personal/base APR factor, self-calibrated; local only
     bankBestBase: null,     // {days, rate} best offered base term
     bankCheckedAt: 0,       // epoch ms of last non-error local bank check
@@ -650,7 +651,7 @@
       (until == null || until * 1000 > Date.now());
     return {
       locked,
-      until: locked ? until : null,
+      until,
       duration: num(cb.duration),
       rate: num(cb.interest_rate),
       investedAt: num(cb.invested_at),
@@ -681,7 +682,7 @@
   }
   async function persistBank() {
     await gmSet(K.bankDetected, JSON.stringify({
-      locked: state.bankLocked, until: state.bankUntil,
+      locked: state.bankLocked, until: state.bankUntil, lockedRate: state.bankLockedRate,
       factor: state.bankFactor, best: state.bankBestBase,
       at: state.bankCheckedAt, ratesAt: state.bankRatesCheckedAt,
     }));
@@ -701,7 +702,11 @@
           // city_bank (no investment) — otherwise this repeats
           // every refresh.
           state.bankCheckedAt = Date.now();
-          if (info) { state.bankLocked = info.locked; state.bankUntil = info.until; }
+          if (info) {
+            state.bankLocked = info.locked;
+            if (info.until) state.bankUntil = info.until;
+            state.bankLockedRate = info.locked && info.rate > 0 ? info.rate : null;
+          }
         }
       }
       if (force || !(state.bankRatesCheckedAt && now - state.bankRatesCheckedAt < BANK_RATES_TTL_MS)) {
@@ -883,14 +888,30 @@
   }
   function bankLockedNote() {
     if (!bankIsLocked()) return null;
-    if (state.bankMode === 'locked') return 'bank locked (override)';
+    const rate = state.bankLockedRate > 0
+      ? ' · locked rate ' + state.bankLockedRate.toFixed(1) + '% APR (info only)' : '';
+    if (state.bankMode === 'locked') return 'bank locked (override)' + rate;
     if (state.bankUntil) {
       const days = Math.max(0, Math.ceil((state.bankUntil * 1000 - Date.now()) / 86400000));
       const d = new Date(state.bankUntil * 1000);
       return 'bank locked until ' + d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) +
-        ' (' + days + 'd) — no new money can go in';
+        ' (' + days + 'd) — no new money can go in' + rate;
     }
-    return 'bank locked — no new money can go in';
+    return 'bank locked — no new money can go in' + rate;
+  }
+  // At/after maturity the bank can take new money again, so compare
+  // the best ready next block against the best rate available THEN.
+  // While locked this never runs and badges stay plain BUY NEXT.
+  function bankMaturityNote(rows) {
+    if (bankIsLocked() || !state.bankUntil || state.bankUntil * 1000 > Date.now()) return null;
+    const apr = bankAprPct();
+    const top = (rows || []).filter(r => !r.stretched && r.info.next && r.info.next.roi != null)
+      .sort((a, b) => b.info.next.roi - a.info.next.roi)[0];
+    if (apr == null || !top) return null;
+    const roi = top.info.next.roi;
+    return 'Bank matured — best ready next block ' + (top.s.acronym || '?') + ' ' + roi.toFixed(1) +
+      '%/yr vs best bank APR now ' + apr.toFixed(1) + '%: ' +
+      (roi >= apr ? 'the block beats the bank.' : 'the bank beats the block — fill the bank first.');
   }
   function bankAprLabel() {
     if (bankIsLocked()) return bankLockedNote();
@@ -1280,7 +1301,7 @@
     } else if (act === 'clear-api') {
       await gmSet(K.apiKey, ''); await gmSet(K.apiSkipped, '');
       state.holdings = {}; state.livePrices = {}; state.livePricesAt = 0;
-      state.bankLocked = null; state.bankUntil = null; state.bankFactor = null; state.bankBestBase = null; state.bankCheckedAt = 0; state.bankRatesCheckedAt = 0; state.holdingsCheckedAt = 0; await gmSet(K.bankDetected, ''); await gmSet(K.cacheHoldings, ''); state.setup = null;
+      state.bankLocked = null; state.bankUntil = null; state.bankLockedRate = null; state.bankFactor = null; state.bankBestBase = null; state.bankCheckedAt = 0; state.bankRatesCheckedAt = 0; state.holdingsCheckedAt = 0; await gmSet(K.bankDetected, ''); await gmSet(K.cacheHoldings, ''); state.setup = null;
       render();
     } else if (act === 'bank-mode') {
       const mode = btn.getAttribute('data-tsa-mode');
@@ -1424,7 +1445,10 @@
           : bankIsLocked() ? esc(bankLockedNote())
           : 'bank unlocked — no active investment') +
         '</b>. Torn bank is one investment at a time: while locked, ' +
-        'no new money can go in, so BUY NEXT ignores bank APR. When ' +
+        'no new money can go in, so BUY NEXT ignores bank APR and the ' +
+        'locked rate is shown as information only. At maturity the ' +
+        'Next tab compares the best ready next block against the best ' +
+        'bank APR available then. When ' +
         'unlocked, next blocks below ' +
         (bankIsLocked() ? 'the best offered bank APR' : (bankAprLabel() || 'bank APR')) +
         ' read BUY NEXT · BANK FIRST (best offered term, personal ' +
@@ -1684,7 +1708,9 @@
       (bankAprLabel()
         ? '<div class="tsa-banknote">' + esc(bankAprLabel().replace(/^./, c => c.toUpperCase())) + (bankIsLocked()
           ? ' — plain BUY NEXT: new cash cannot go into the bank until maturity, so bank APR is not compared.'
-          : ' — BUY NEXT · BANK FIRST means the next block is below that APR; fill the bank first.') + ' Bank lock is auto-detected on this device (override in Settings).</div>' : '') +
+          : ' — BUY NEXT · BANK FIRST means the next block is below that APR; fill the bank first.') +
+        (bankMaturityNote(rows) ? ' ' + esc(bankMaturityNote(rows)) : '') +
+        ' Bank lock is auto-detected on this device (override in Settings).</div>' : '') +
       '<div class="tsa-nb-head"><span>Stock</span><span>Next block</span><span class="tsa-num">ROI/yr</span><span>Signal</span><span></span></div>';
     const showReady = state.nextFilter !== 'wait';
     const showWait = state.nextFilter !== 'ready';
@@ -1804,6 +1830,7 @@
     if (bd && typeof bd.locked === 'boolean') {
       state.bankLocked = bd.locked;
       state.bankUntil = num(bd.until);
+      state.bankLockedRate = num(bd.lockedRate) > 0 ? num(bd.lockedRate) : null;
       state.bankFactor = num(bd.factor) > 0 ? num(bd.factor) : null;
       state.bankBestBase = bd.best && num(bd.best.rate) > 0 ? bd.best : null;
       state.bankCheckedAt = Number(bd.at) || 0;
