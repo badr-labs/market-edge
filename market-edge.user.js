@@ -1209,7 +1209,7 @@
     #tsa-panel .tsa-chip button{background:none;border:none;color:#ef9a9a;cursor:pointer;font-size:11px;padding:0 3px;line-height:1}
     #tsa-panel .tsa-quickmute{background:#2e2410;border:1px solid #5b4a2e;border-radius:10px;color:#e8c97a;cursor:pointer;font-size:10px;padding:2px 8px;margin:0 5px 6px 0}
     #tsa-panel .tsa-count.tsa-c-muted{cursor:pointer;color:#aaa}
-    #tsa-panel .tsa-nb-head,#tsa-panel .tsa-nb-row{display:grid;grid-template-columns:54px 1fr 52px 78px 16px;gap:6px;align-items:center;padding:5px 9px;font-size:10px}
+    #tsa-panel .tsa-nb-head,#tsa-panel .tsa-nb-row{display:grid;grid-template-columns:70px 1fr 56px 72px 16px;gap:6px;align-items:center;padding:5px 9px;font-size:10px}
     #tsa-panel .tsa-nb-head{font-size:9px;color:#666;text-transform:uppercase;border-bottom:1px solid #2a2a2a;background:#111}
     #tsa-panel .tsa-nb-row{border-bottom:1px solid #242424;cursor:pointer;min-width:0}
     #tsa-panel .tsa-nb-row:hover{background:#1e1e1e}
@@ -2177,7 +2177,7 @@
         (VALUED[acrOf(s)] ? '<br>' + esc(VALUED[acrOf(s)].unit) + ' / ' + (info.next.freqDays || 7) + 'd · ' + esc(anchorText(s)) : '') +
         (isEstimate(s) ? ' · <span style="color:#e8c97a" title="' + esc(s.benefit_note || 'Estimated benefit — real value depends on your level/stats.') + '">⚠ ' + (hasOwnValuation(s) ? 'your value' : 'estimate') + '</span>' : '') +
         (info.progress && info.progress.doneShares>0 ? '<br>'+info.progress.pct.toFixed(0)+'% to block · '+fmtInt(info.next.remaining)+' left' : '') +
-        '<br>' + fmtMoney(info.next.cost) + ' remaining' + aff + '</span>' +
+        '<br>' + fmtMoney(info.next.cost) + (typeof affOverride === 'string' ? aff : ' remaining' + aff) + '</span>' +
         '<span class="tsa-num" style="color:#81c784;font-weight:700" title="Return on capital per payout period, annualised beside it; block price $' + fmtPrice(info.next.blockPrice) + ' at ' + esc(fmtDateTime(state.payload && state.payload.generated_at) || 'payload time') + '">' + (info.next.roiPeriod != null ? fmtRoi(info.next.roiPeriod) + '/' + (info.next.freqDays || '?') + 'd<br><span style="color:#888;font-weight:400">' + fmtRoi(info.next.roi) + '/yr</span>' : fmtRoi(info.next.roi) + '/yr') + '</span>' +
         '<span class="tsa-badge tsa-b-' + (badgeOverride || r.sig).replace(/[^A-Z]/g, '') + '" style="flex:none;width:100%;min-width:0;box-sizing:border-box">' + esc(badgeOverride || r.sig) + '</span>' +
         muteBtnHtml(s) + '</div>';
@@ -2269,7 +2269,7 @@
       const sellRowHtml = '<div class="tsa-nb-row" data-tsa-open="' + esc(adviseOpt.acr) + '">' +
           '<span><b style="color:#fff">1. ' + esc(adviseOpt.acr) + '</b>' +
           '<div class="tsa-nb-sub">' + (sellRow && !sellRow.info.next
-            ? 'max blocks — no next block' : 'sell to fund the buy') + '</div></span>' +
+            ? 'max blocks' : 'funds the buy') + '</div></span>' +
           '<span class="tsa-nb-sub">sell ' + adviseOpt.blocksSold +
           (adviseOpt.blocksSold === 1 ? ' block (' : ' blocks (') +
           fmtInt(adviseOpt.sellShares) + ' shares)' +
@@ -2277,7 +2277,7 @@
           '<br>nets ' + fmtMoneyExact(adviseOpt.proceeds) + ' after 0.1% fee' +
           ' · forgone ' + fmtMoneyExact(adviseOpt.forgone) + '/yr</span>' +
           '<span class="tsa-num" style="color:#e8c97a;font-weight:700">' +
-          fmtRoi(adviseOpt.blockRoi) + '/yr<br><span style="color:#888;font-weight:400">blended, sold</span></span>' +
+          fmtRoi(adviseOpt.blockRoi) + '/yr<br><span style="color:#888;font-weight:400">blended<br>sold</span></span>' +
           '<span class="tsa-badge tsa-b-SELL" style="flex:none;width:100%;min-width:0;box-sizing:border-box">SELL</span>' +
           (sellRow ? muteBtnHtml(sellRow.s) : '') + '</div>';
       html += '<div class="tsa-group">Advice — sell ' + esc(adviseOpt.acr) +
@@ -2287,7 +2287,7 @@
         // counted) was a number clash. The funding line above owns
         // the exact leftover; the row just names the frame.
         sellRowHtml + rowHtml(adviseTarget, 1, 'BUY',
-          ' · <span style="color:#81c784">covered by the sale</span>');
+          ' to buy — <span style="color:#81c784">covered by the sale</span>');
     } else {
       const showReady = state.nextFilter !== 'wait';
       const showWait = state.nextFilter !== 'ready';
