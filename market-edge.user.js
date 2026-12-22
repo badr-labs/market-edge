@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.3.0
+// @version      1.4.0
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.3.0 — by Bad-R [2733604].
+ * Market Edge 1.4.0 — by Bad-R [2733604].
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
@@ -38,14 +38,19 @@
  * Market Edge script for everyone, including its author. Your Torn
  * API key is sent only to
  * api.torn.com. Your holdings, cash and trades never leave your
- * browser; holdings and your city-bank investment are
+ * browser; holdings, cash on hand and your city-bank investment are
  * read locally via the Torn API (whether the bank is locked, its
- * maturity, and your personal bank APR factor are computed/used
- * on this device only; the balance itself is never sent or stored)
- * and matched against the
+ * maturity, your personal bank APR factor, and on hand + vault + a faction
+ * balance you type in yourself for Next-tab affordability are
+ * computed/used on this device only; balances are never sent to
+ * the server or stored, and bank money is never counted as
+ * spendable — the bank only ever locks) and matched
+ * against the
  * signals on this device only.
  * Local cache: the last server payload, your session token, your
- * skipped/muted stock list and your Torn API key are stored in
+ * skipped/muted stock list, your own MCS/EVL/CBD payout valuations,
+ * your last Next-tab top pick (anti-flap) and your Torn API key are
+ * stored in
  * Tampermonkey GM
  * storage on this browser. A background timer refreshes the signals
  * every 60 seconds while the tab is visible, and pauses while the
@@ -53,10 +58,14 @@
  * Signals are advice, not automated actions; the script never buys or
  * sells for you and performs no automated trades.
  *
- * The client contains no signal logic of its own: every signal,
- * buy@/sell@ price, percentile, ROI figure and block row shown here
- * comes from the server payload. The only local arithmetic is
- * personalization: how many benefit blocks your own shares cover,
+ * Server signals, buy@/sell@ prices, percentiles and block rows come
+ * from the server payload. Local arithmetic is personalization only:
+ * your own MCS/EVL/CBD valuation (Settings; market default until you
+ * change it) re-prices those three ROIs and the Next ranking on this
+ * device, passive blocks you already own are held out of Next, and
+ * affordability reads on hand + vault + your manually entered
+ * faction balance locally; bank money never counts as spendable. Plus: how many
+ * benefit blocks your own shares cover,
  * how many shares remain to complete a partly-owned next block, and
  * the cost of those remaining shares, plus lot-level cost/P&L from
  * your own transaction lots (also local). P&L and remaining-block
@@ -79,7 +88,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.3.0';
+  const VERSION = '1.4.0';
   const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
   const SERVER = 'https://market-edge.tailf7c1a7.ts.net';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
@@ -109,7 +118,19 @@
     bankDetected: 'tsa_srv_bank_detected', // lock state/maturity/APR factor only, never balance
     cacheHoldings: 'tsa_srv_cache_holdings', // cross-tab local cache {at,holdings}
     cachePrices: 'tsa_srv_cache_prices', // cross-tab local cache {at,prices}
+    valuation: 'tsa_srv_valuation', // {MCS,EVL,CBD} own $ per payout; local only
+    nextPick: 'tsa_srv_next_pick', // last Next top pick {acr,roi}; anti-flap, local only
+    factionManual: 'tsa_srv_faction_manual', // player-typed faction balance; default 0, local only
   };
+  // Perks whose value is the player's call, not ours (Ahmed/Maha,
+  // 2026-12-22): each gets one setting — what is one payout worth to
+  // you — defaulted from the market payout_value in the payload.
+  const VALUED = {
+    MCS: { unit: '100 energy' },
+    EVL: { unit: '1,000 happiness' },
+    CBD: { unit: '50 nerve' },
+  };
+  const NEXT_HYSTERESIS = 0.05; // challenger must beat last pick's ROI by >5% relative
 
   // ---------- state ----------
   const state = {
@@ -122,7 +143,7 @@
     ignored: new Set(),     // acronyms skipped/muted locally (GM-persisted)
     sort: 'signal',         // signal | roi
     sigFilter: '',          // '' = all signals; else BUY | HOLD | SELL/AVOID group (GM-persisted)
-    nextFilter: '',         // '' = all next blocks; else ready | wait (GM-persisted, own key)
+    nextFilter: '',         // '' = all; else ready | wait | advise (GM-persisted, own key)
     query: '',
     banner: null,           // { kind: 'info'|'warn'|'error', text, action? }
     greyed: false,          // auth failure: keep last payload visible, greyed
@@ -146,6 +167,12 @@
     bankCheckedAt: 0,       // epoch ms of last non-error local bank check
     bankRatesCheckedAt: 0,
     holdingsCheckedAt: 0,
+    valuation: {},          // {MCS,EVL,CBD} own $/payout overrides; local only
+    cash: null,             // wallet cash on hand; local only, never stored/sent
+    vault: null,            // property vault cash; local only, never stored/sent
+    factionManual: 0,       // player-typed faction balance (manual only; default 0)
+    moneyCheckedAt: 0,
+    nextPick: null,         // {acr, roi} last Next top pick (hysteresis)
   };
   let panel = null;
   let bodyEl = null;
@@ -170,6 +197,23 @@
     return '$' + Math.round(n);
   };
   const fmtRoi = v => { const n = num(v); return n == null ? '—' : n.toFixed(1) + '%'; };
+  // Full dollars for arithmetic lines (funding): rounded millions
+  // do not add up at small numbers (1.2M + 439.6k - 1.6M != 129.6k
+  // on screen), so every term and the result print exact.
+  const fmtMoneyExact = v => { const n = num(v); return n == null ? '—' : '$' + Math.round(n).toLocaleString('en-US'); };
+  // Money typed by the player: plain digits with/without commas, or
+  // k/m/b shorthand in either case (60M -> 60000000, 1.5b -> 1.5e9).
+  // Empty means 0 (clear). Anything unparseable returns null so the
+  // caller can reject it instead of silently reading it as zero.
+  const parseMoneyInput = raw => {
+    const s = String(raw == null ? '' : raw).trim().replace(/^\$\s*/, '');
+    if (s === '') return 0;
+    const m = s.match(/^(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?\s*([kKmMbB])?$/);
+    if (!m) return null;
+    const mult = !m[3] ? 1 : { k: 1e3, m: 1e6, b: 1e9 }[m[3].toLowerCase()];
+    const v = Number(m[1].replace(/,/g, '') + (m[2] ? '.' + m[2] : '')) * mult;
+    return isFinite(v) && v >= 0 ? Math.round(v) : null;
+  };
   const fmtTime = iso => {
     const d = iso ? new Date(iso) : null;
     return (d && isFinite(d)) ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—';
@@ -643,8 +687,16 @@
   function parseBankInfo(resp) {
     const m = resp && (resp.money || resp);
     if (!m || typeof m !== 'object') return null;
+    // Liquid (Ahmed, 2026-12-22): on hand + vault + faction balance
+    // the player typed in (manual only, default 0 — not every faction
+    // grants API faction access, so the API faction figure is NOT
+    // auto-used). The bank can only lock: nothing liquid stays in it,
+    // so bank money is never spendable and never counted here, locked
+    // or matured. Balances stay in memory on this device only.
+    const cash = num(m.wallet);
+    const vault = num(m.vault);
     const cb = m.city_bank;
-    if (!cb || typeof cb !== 'object') return { locked: false };
+    if (!cb || typeof cb !== 'object') return { locked: false, cash, vault };
     const amount = num(cb.amount);
     const until = num(cb.until);
     const locked = (amount != null && amount > 0) &&
@@ -655,7 +707,35 @@
       duration: num(cb.duration),
       rate: num(cb.interest_rate),
       investedAt: num(cb.invested_at),
+      cash,
+      vault,
     };
+  }
+  // Money the player can actually spend on a block right now.
+  function availableFunds() {
+    if (state.cash == null && state.vault == null && !(state.factionManual > 0)) return null;
+    return (state.cash || 0) + (state.vault || 0) + (state.factionManual || 0);
+  }
+  // Anchor range text for MCS/EVL/CBD: native unit first, then the
+  // dated market anchors as a range — never one blended figure. The
+  // ranking default is the labelled market-default anchor (same
+  // replacement-cost family for all three); the player's own number,
+  // when set, replaces it entirely.
+  function anchorText(stock) {
+    const anchors = (Array.isArray(stock && stock.anchors) ? stock.anchors : [])
+      .filter(a => a && num(a.value) > 0);
+    const date = fmtDateTime(state.payload && state.payload.values_updated_at);
+    if (anchors.length > 1) {
+      const vals = anchors.map(a => num(a.value));
+      return 'market anchors ' + fmtMoney(Math.min(...vals)) + '–' +
+        fmtMoney(Math.max(...vals)) + ' (' +
+        anchors.map(a => a.label + ' ' + fmtMoney(a.value)).join(', ') + ')' +
+        (date ? ', values ' + date : '');
+    }
+    const dflt = num(stock && stock.payout_value);
+    return dflt != null
+      ? 'market-default anchor ' + fmtMoney(dflt) + (date ? ' (values ' + date + ')' : '')
+      : 'no market anchor in payload';
   }
   function parseBankGrid(resp) {
     const raw = resp && (resp.bank || resp.terms);
@@ -680,6 +760,7 @@
     if (state.bankLocked === true && state.bankUntil && state.bankUntil * 1000 <= Date.now()) return false;
     return state.bankLocked === true;
   }
+  // Lock state/maturity/factor only — balances are never persisted.
   async function persistBank() {
     await gmSet(K.bankDetected, JSON.stringify({
       locked: state.bankLocked, until: state.bankUntil, lockedRate: state.bankLockedRate,
@@ -691,10 +772,13 @@
     const now = Date.now();
     const lockFresh = state.bankCheckedAt && now - state.bankCheckedAt < BANK_TTL_MS &&
       !(state.bankLocked && state.bankUntil && state.bankUntil * 1000 <= now);
-    if (!force && lockFresh && state.bankRatesCheckedAt && now - state.bankRatesCheckedAt < BANK_RATES_TTL_MS) return;
+    // Cash moves, so money re-reads on the holdings cadence even
+    // while the bank lock state itself is still fresh.
+    const moneyFresh = state.moneyCheckedAt && now - state.moneyCheckedAt < HOLDINGS_TTL_MS;
+    if (!force && lockFresh && moneyFresh && state.bankRatesCheckedAt && now - state.bankRatesCheckedAt < BANK_RATES_TTL_MS) return;
     try {
       let info = null;
-      if (force || !lockFresh) {
+      if (force || !lockFresh || !moneyFresh) {
         const res = await tornXhr('https://api.torn.com/v2/user/money?key=' + encodeURIComponent(apiKey));
         if (res.json && !res.json.error) {
           info = parseBankInfo(res.json);
@@ -706,6 +790,9 @@
             state.bankLocked = info.locked;
             if (info.until) state.bankUntil = info.until;
             state.bankLockedRate = info.locked && info.rate > 0 ? info.rate : null;
+            if (info.cash != null) state.cash = info.cash;
+            if (info.vault != null) state.vault = info.vault;
+            state.moneyCheckedAt = Date.now();
           }
         }
       }
@@ -770,6 +857,53 @@
   }
 
   // ---------- local personalization ----------
+  const acrOf = s => String((s && s.acronym) || '').toUpperCase();
+  const isPassive = s => !!s && (s.passive === true || s.benefit_kind === 'passive' ||
+    (Array.isArray(s.flags) && s.flags.includes('passive')));
+  // Own valuation for MCS/EVL/CBD: $ per payout of one block.
+  // Default = server market payout_value; the player's number wins.
+  function payoutValue(stock) {
+    const acr = acrOf(stock);
+    if (VALUED[acr] && num(state.valuation[acr]) > 0) return num(state.valuation[acr]);
+    return num(stock && stock.payout_value);
+  }
+  function hasOwnValuation(stock) {
+    const acr = acrOf(stock);
+    return !!(VALUED[acr] && num(state.valuation[acr]) > 0);
+  }
+  // First-block ROI %/yr at the player's own valuation where set,
+  // otherwise the server figure. ROI carries its block price with it:
+  // cost = req x current (live) price, so it moves with the market.
+  function effectiveRoi(stock, price) {
+    const acr = acrOf(stock);
+    if (VALUED[acr] && hasOwnValuation(stock)) {
+      const req = num(stock.req_shares) ||
+        (Array.isArray(stock.blocks) && stock.blocks[0] ? num(stock.blocks[0].shares) : null);
+      const freq = num(stock.freq_days) || 7;
+      const px = price != null ? price : num(stock.price);
+      if (req > 0 && px > 0) return payoutValue(stock) * 365 / freq / (req * px) * 100;
+    }
+    return num(stock.roi_year_pct);
+  }
+  // Passive perk status from lot timestamps (estimate): the date
+  // cumulative held shares first reached the block requirement,
+  // +7 days. Sales remove newest lots first, so this can only be
+  // approximate — labelled as such wherever shown.
+  function passiveStatus(stock, info) {
+    const req = num(stock.req_shares) ||
+      (Array.isArray(stock.blocks) && stock.blocks[0] ? num(stock.blocks[0].shares) : null);
+    if (!req || info.owned < 1) return null;
+    const lots = (info.lots || []).filter(l => l.timestamp > 0)
+      .slice().sort((a, b) => a.timestamp - b.timestamp);
+    let cum = 0, reachedAt = null;
+    for (const l of lots) { cum += l.shares || 0; if (cum >= req) { reachedAt = l.timestamp; break; } }
+    if (!reachedAt) return { live: null, text: 'perk live 7 days after the block was completed' };
+    const liveAt = (reachedAt + 7 * 86400) * 1000;
+    if (liveAt <= Date.now()) return { live: true, text: 'perk live (est. from purchase lots)' };
+    const d = new Date(liveAt);
+    return { live: false, text: 'perk live ~' +
+      d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) + ' (est.)' };
+  }
   // Owned blocks from the server block table: block 1 needs req shares,
   // each further block doubles the increment, so n blocks need
   // req * (2^n - 1) shares in total. If the shares owned fall short of
@@ -815,6 +949,15 @@
         cost: price != null ? remaining * price
           : fullCost != null ? fullCost * remaining / fullShares : null,
         roi: (firstRoi != null && req > 0) ? firstRoi * req / remaining : null,
+        // Return on capital per payout period (brief Four): one
+        // payout's value over the spend still required. Annualised
+        // roi above is this scaled by 365/freq and is what ranking
+        // compares across 7d/31d cycles.
+        roiPeriod: (() => { const pv = payoutValue(stock);
+          const c = price != null ? remaining * price : null;
+          return (pv != null && c > 0) ? pv / c * 100 : null; })(),
+        freqDays: num(stock.freq_days) || null,
+        blockPrice: price,
         baseRoi: firstRoi,
       };
     };
@@ -824,11 +967,18 @@
       if (row) {
         const increment = num(row.shares) != null ? num(row.shares)
           : (req && req > 0 ? req * Math.pow(2, owned) : null);
-        next = makeNext(Number(row.n) || owned + 1, increment, num(row.cost), num(stock.roi_year_pct));
+        next = makeNext(Number(row.n) || owned + 1, increment, num(row.cost), effectiveRoi(stock, price));
       }
     } else if (nb && owned === 0) {
-      next = makeNext(1, num(nb.shares), num(nb.cost), num(stock.roi_year_pct) != null ? num(stock.roi_year_pct) : num(nb.roi_year_pct));
+      next = makeNext(1, num(nb.shares), num(nb.cost), effectiveRoi(stock, price) != null ? effectiveRoi(stock, price) : num(nb.roi_year_pct));
     }
+    // Blocks beyond the server table (n>4) and the MCS 10-block cap:
+    // synthesise the next increment from req doubling so long-held
+    // positions still rank; never advise past a hard cap.
+    if (!next && req > 0 && !(num(stock.max_blocks) && owned >= num(stock.max_blocks))) {
+      next = makeNext(owned + 1, req * Math.pow(2, owned), null, effectiveRoi(stock, price));
+    }
+    if (num(stock.max_blocks) && owned >= num(stock.max_blocks)) next = null;
     const lots = (state.holdings[acr] && Array.isArray(state.holdings[acr].lots)) ? state.holdings[acr].lots : [];
     const lotRows = lots.map(l => {
       const grossPl = (price != null && l.price != null) ? (price - l.price) * l.shares : null;
@@ -855,7 +1005,7 @@
       const doneShares = next.fullShares - next.remaining;
       progress = { doneShares, pct: next.fullShares>0 ? Math.max(0,Math.min(100,doneShares/next.fullShares*100)) : 0 };
     }
-    return { shares, owned, next, lots: lotRows, blended, totalPl, totalGrossPl, totalFee, breakEven, netProfitable, progress, price, priceLive: eff.live };
+    return { shares, owned, next, lots: lotRows, blended, totalPl, totalGrossPl, totalFee, breakEven, netProfitable, progress, price, priceLive: eff.live, req, roi: effectiveRoi(stock, price) };
   }
 
   function rawSignal(stock, tab) {
@@ -905,7 +1055,7 @@
   function bankMaturityNote(rows) {
     if (bankIsLocked() || !state.bankUntil || state.bankUntil * 1000 > Date.now()) return null;
     const apr = bankAprPct();
-    const top = (rows || []).filter(r => !r.stretched && r.info.next && r.info.next.roi != null)
+    const top = (rows || []).filter(r => !r.stretched && r.info.next && r.info.next.roi != null && !(isPassive(r.s) && r.info.owned >= 1))
       .sort((a, b) => b.info.next.roi - a.info.next.roi)[0];
     if (apr == null || !top) return null;
     const roi = top.info.next.roi;
@@ -926,7 +1076,8 @@
   // Plain BUY NEXT when the bank is locked (new cash cannot go in),
   // when the next block beats the best offered bank APR, or when no
   // comparison rate is known. Below it, BUY NEXT · BANK FIRST.
-  function buyNextBadge(info) {
+  function buyNextBadge(info, stock) {
+    if (stock && isPassive(stock) && info.owned >= 1) return null;
     if (!info.next || info.next.roi == null || info.next.roi < 15) return null;
     const apr = bankAprPct();
     if (bankIsLocked() || apr == null || info.next.roi >= apr) return 'BUY NEXT';
@@ -936,9 +1087,21 @@
     const sig = rawSignal(stock, tab);
     if (!sig) return '—';
     if (sig === 'SELL' && !(info.shares > 0)) return 'AVOID';
+    // Passive block owned: hold, do not touch — selling even 1 share
+    // kills the perk, so it is never a sell candidate on any tab.
+    if (isPassive(stock) && info.owned >= 1) return 'HOLD';
     if (feeBlockedSell(stock, tab, info)) return 'HOLD';
-    if (tab === 'long' && sig === 'BUY' && info.owned >= 1) {
-      return buyNextBadge(info) || 'HOLD';
+    if (tab === 'long' && info.owned >= 1 && (sig === 'BUY' || hasOwnValuation(stock))) {
+      return buyNextBadge(info, stock) || 'HOLD';
+    }
+    // Own valuation set: the long BUY/HOLD line follows the player's
+    // ROI (>=15%/yr, not stretched), not the market-default signal.
+    if (tab === 'long' && hasOwnValuation(stock) && info.owned < 1) {
+      const p365 = stock.pct ? num(stock.pct.p365) : null;
+      const stretched = (Array.isArray(stock.flags) && stock.flags.includes('stretched')) ||
+        (p365 != null && p365 > 80);
+      if (info.roi != null && info.roi >= 15 && !stretched) return 'BUY';
+      if (sig === 'BUY') return 'HOLD';
     }
     return sig;
   }
@@ -949,7 +1112,6 @@
   // portfolio view) greyed out, where they can be unmuted. Nothing is
   // auto-muted: estimate-benefit stocks are only flagged, the user
   // decides. The list never leaves this browser.
-  const acrOf = s => String((s && s.acronym) || '').toUpperCase();
   const isMuted = s => state.ignored.has(acrOf(s));
   const isEstimate = s => !!s && (s.benefit_kind === 'estimate' ||
     (Array.isArray(s.flags) && s.flags.includes('estimate_benefit')));
@@ -985,6 +1147,16 @@
     #tsa-panel .tsa-tabs{display:flex;border-bottom:1px solid #2a2a2a;flex-shrink:0}
     #tsa-panel .tsa-tabs button{flex:1;padding:5px 0;background:transparent;border:none;color:#888;cursor:pointer;font-size:11px;border-bottom:2px solid transparent}
     #tsa-panel .tsa-tabs button.tsa-on{color:#fff;border-bottom-color:#4caf50}
+    #tsa-panel .tsa-tabs button + button{border-left:1px solid #2a2a2a}
+    #tsa-panel.tsa-light .tsa-tabs button + button{border-left-color:#d8d8d2}
+    #tsa-panel .tsa-advice{padding:6px 9px;font-size:10px;line-height:1.45;color:#cfe8d2;background:rgba(76,175,80,.08);border-bottom:1px solid #2a2a2a}
+    #tsa-panel.tsa-light .tsa-advice{color:#1b4d22;background:rgba(76,175,80,.12);border-bottom-color:#ddd}
+    #tsa-panel .tsa-advise{margin:6px 8px;padding:7px 9px;border:1px solid #2e5b31;border-radius:10px;background:rgba(76,175,80,.10);font-size:10.5px;line-height:1.5;color:#d7ecd9}
+    #tsa-panel.tsa-light .tsa-advise{color:#1b4d22;background:rgba(76,175,80,.14);border-color:#9ccc9f}
+    #tsa-panel .tsa-advise-title{font-size:9px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:#81c784;margin-bottom:2px}
+    #tsa-panel.tsa-light .tsa-advise-title{color:#2e7d32}
+    #tsa-panel .tsa-advise-row{display:flex;gap:6px;flex-wrap:wrap}
+    #tsa-panel .tsa-advise-row b{flex:none}
     #tsa-panel .tsa-controls{display:flex;gap:6px;padding:6px 8px;border-bottom:1px solid #262626;flex-shrink:0}
     #tsa-panel .tsa-controls input{flex:1;min-width:0;padding:5px 7px;background:#0f0f0f;border:1px solid #333;border-radius:4px;color:#eee;font-size:11px}
     #tsa-panel .tsa-controls select{flex:0 0 104px;padding:5px 4px;background:#0f0f0f;border:1px solid #333;border-radius:4px;color:#ccc;font-size:11px}
@@ -1001,6 +1173,7 @@
     #tsa-panel .tsa-count.tsa-c-buy{color:#81c784;border-color:#2e5b31;background:#162416}
     #tsa-panel .tsa-count.tsa-c-sell{color:#ef9a9a;border-color:#5b2e2e;background:#241616}
     #tsa-panel .tsa-count.tsa-c-hold{color:#e8c97a;border-color:#5b4a2e;background:#242016}
+    #tsa-panel .tsa-count.tsa-c-advise{color:#a5d6a7;border-color:#2e5b31;background:rgba(76,175,80,.14)}
     #tsa-panel button.tsa-count{cursor:pointer;font-family:inherit}
     #tsa-panel button.tsa-count:hover{filter:brightness(1.35)}
     #tsa-panel button.tsa-count.tsa-filter-on{outline:2px solid currentColor;outline-offset:-2px}
@@ -1036,7 +1209,7 @@
     #tsa-panel .tsa-chip button{background:none;border:none;color:#ef9a9a;cursor:pointer;font-size:11px;padding:0 3px;line-height:1}
     #tsa-panel .tsa-quickmute{background:#2e2410;border:1px solid #5b4a2e;border-radius:10px;color:#e8c97a;cursor:pointer;font-size:10px;padding:2px 8px;margin:0 5px 6px 0}
     #tsa-panel .tsa-count.tsa-c-muted{cursor:pointer;color:#aaa}
-    #tsa-panel .tsa-nb-head,#tsa-panel .tsa-nb-row{display:grid;grid-template-columns:54px 1fr 52px 78px 16px;gap:6px;align-items:center;padding:5px 9px;font-size:10px}
+    #tsa-panel .tsa-nb-head,#tsa-panel .tsa-nb-row{display:grid;grid-template-columns:70px 1fr 56px 72px 16px;gap:6px;align-items:center;padding:5px 9px;font-size:10px}
     #tsa-panel .tsa-nb-head{font-size:9px;color:#666;text-transform:uppercase;border-bottom:1px solid #2a2a2a;background:#111}
     #tsa-panel .tsa-nb-row{border-bottom:1px solid #242424;cursor:pointer;min-width:0}
     #tsa-panel .tsa-nb-row:hover{background:#1e1e1e}
@@ -1205,16 +1378,17 @@
       panel = document.createElement('section');
       panel.id = 'tsa-panel';
       panel.innerHTML =
-        '<div class="tsa-head"><span class="tsa-title">Market Edge v' + VERSION + '</span>' +
-        '<button type="button" data-tsa="settings" title="Settings — skipped/muted stocks">⚙</button>' +
+        '<div class="tsa-head"><span class="tsa-title">Market Edge</span>' +
+        '<button type="button" data-tsa="help" title="How to use Market Edge">?</button>' +
+        '<button type="button" data-tsa="settings" title="Settings — valuations, bank, skipped/muted stocks">⚙</button>' +
         '<button type="button" data-tsa="refresh" title="Refresh now (forces fresh signals, holdings and live prices)">↻</button>' +
         '<button type="button" data-tsa="min" title="Minimise">–</button></div>' +
         '<div class="tsa-tabs">' +
-        '<button type="button" data-tsa-tab="long">Long</button>' +
-        '<button type="button" data-tsa-tab="swing">Swing</button>' +
-        '<button type="button" data-tsa-tab="day">Day</button>' +
-        '<button type="button" data-tsa-tab="next">Next</button>' +
-        '<button type="button" data-tsa-tab="all">All</button></div>' +
+        '<button type="button" data-tsa-tab="long" title="Long: benefit-block investing — buy/hold/sell on ROI and year price position">Long</button>' +
+        '<button type="button" data-tsa-tab="swing" title="Swing: weeks-scale dips and extensions (30/90-day position)">Swing</button>' +
+        '<button type="button" data-tsa-tab="day" title="Day: short-term setups only where the move can beat the 0.1% sell fee">Day</button>' +
+        '<button type="button" data-tsa-tab="next" title="Next: your next benefit blocks ranked by ROI at your valuations, against on hand + vault + manual faction balance">Next</button>' +
+        '<button type="button" data-tsa-tab="all" title="All: every stock incl. muted, long view">All</button></div>' +
         '<div class="tsa-controls">' +
         '<input type="search" data-tsa-search placeholder="Filter stocks…" autocomplete="off">' +
         '<select data-tsa-sort title="Sort by">' +
@@ -1301,7 +1475,7 @@
     } else if (act === 'clear-api') {
       await gmSet(K.apiKey, ''); await gmSet(K.apiSkipped, '');
       state.holdings = {}; state.livePrices = {}; state.livePricesAt = 0;
-      state.bankLocked = null; state.bankUntil = null; state.bankLockedRate = null; state.bankFactor = null; state.bankBestBase = null; state.bankCheckedAt = 0; state.bankRatesCheckedAt = 0; state.holdingsCheckedAt = 0; await gmSet(K.bankDetected, ''); await gmSet(K.cacheHoldings, ''); state.setup = null;
+      state.bankLocked = null; state.bankUntil = null; state.bankLockedRate = null; state.bankFactor = null; state.bankBestBase = null; state.bankCheckedAt = 0; state.bankRatesCheckedAt = 0; state.holdingsCheckedAt = 0; state.cash = null; state.vault = null; state.moneyCheckedAt = 0; await gmSet(K.bankDetected, ''); await gmSet(K.cacheHoldings, ''); state.setup = null;
       render();
     } else if (act === 'bank-mode') {
       const mode = btn.getAttribute('data-tsa-mode');
@@ -1319,6 +1493,38 @@
       state.setup = null; render();
     } else if (act === 'settings') {
       state.setup = state.setup === 'settings' ? null : 'settings'; render();
+    } else if (act === 'help') {
+      state.setup = state.setup === 'help' ? null : 'help'; render();
+    } else if (act === 'save-valuation') {
+      const next = {};
+      for (const acr of Object.keys(VALUED)) {
+        const input = panel.querySelector('[data-tsa-valuation="' + acr + '"]');
+        const v = input ? num(String(input.value).replace(/[^0-9.]/g, '')) : null;
+        const stock = ((state.payload && state.payload.stocks) || []).find(x => acrOf(x) === acr);
+        const dflt = stock ? num(stock.payout_value) : null;
+        // Equal to the market default = no override, so it keeps
+        // tracking the market instead of freezing today's price.
+        if (v > 0 && !(dflt > 0 && Math.abs(v - dflt) < 1)) next[acr] = Math.round(v);
+      }
+      state.valuation = next;
+      await gmSet(K.valuation, JSON.stringify(next));
+      state.banner = { kind: 'info', text: 'Valuations saved on this device — MCS/EVL/CBD ROI and Next now rank on your numbers.' };
+      render();
+    } else if (act === 'save-faction') {
+      const input = panel.querySelector('[data-tsa-faction-manual]');
+      const v = input ? parseMoneyInput(input.value) : null;
+      if (v == null) {
+        state.banner = { kind: 'warn', text: 'Faction balance not saved — enter plain digits (60,000,000) or shorthand like 60M, 500k, 1.5b. Your previous balance is unchanged.' };
+        render(); return;
+      }
+      state.factionManual = v;
+      await gmSet(K.factionManual, String(state.factionManual));
+      state.banner = { kind: 'info', text: 'Faction balance saved on this device — Next affordability now counts on hand + vault + ' + fmtMoney(state.factionManual) + ' faction. Bank money still never counts.' };
+      render();
+    } else if (act === 'reset-valuation') {
+      state.valuation = {};
+      await gmSet(K.valuation, '{}');
+      render();
     } else if (act === 'add-ignored') {
       const input = panel.querySelector('[data-tsa-ignored-input]');
       const q = String(input && input.value || '').trim().toUpperCase();
@@ -1412,7 +1618,82 @@
       '<p style="color:#888">By Bad-R [2733604] · © Bad-R. All rights reserved.</p>';
   }
 
+  function valuationSettingsHtml() {
+    const stocks = (state.payload && state.payload.stocks) || [];
+    const rows = Object.keys(VALUED).map(acr => {
+      const stock = stocks.find(x => acrOf(x) === acr);
+      const dflt = stock ? num(stock.payout_value) : null;
+      const own = num(state.valuation[acr]);
+      const freq = stock && num(stock.freq_days) ? num(stock.freq_days) : 7;
+      const extra = acr === 'EVL'
+        ? ' Worth most while happy-jumping at low stats; at high stats it is mainly fewer Switzerland happy-refill trips — price it for your level, not a headline.'
+        : acr === 'MCS'
+        ? ' Anchors differ wildly (points refill vs Xanax vs FHC/cans); the range is the honest answer.'
+        : ' Priced against nerve substitutes (alcohol / points refill), never against stats or level.';
+      // Inputs start EMPTY (brief One): the market default is shown
+      // as a labelled anchor, never pre-filled as if it were yours.
+      // Empty = rank on the market-default anchor; a number = rank
+      // on yours. That resolves market-default vs empty-input.
+      return '<p style="margin:4px 0"><b>' + acr + '</b> — ' +
+        esc(VALUED[acr].unit) + ' every ' + freq + 'd. ' +
+        esc(stock ? anchorText(stock) : '') + '.' + extra + '<br>' +
+        'One payout is worth to me $' +
+        '<input type="text" inputmode="numeric" data-tsa-valuation="' + acr +
+        '" value="' + esc(own > 0 ? own : '') +
+        '" placeholder="' + esc(dflt != null ? 'empty = market default ' + fmtMoney(dflt) : 'your $ per payout') +
+        '" style="width:190px"> <span style="color:#888">' +
+        (own > 0 ? 'your number is in use' : 'empty: market-default anchor in use') +
+        '</span></p>';
+    }).join('');
+    return '<p><b>Your MCS / EVL / CBD valuations</b></p>' +
+      '<p>Energy, happiness and nerve are worth different amounts to ' +
+      'different players, so Market Edge does not price them for you. ' +
+      'Native unit first, dated market anchors as a range beside it — ' +
+      'never one blended figure. Leave a box empty to rank on the ' +
+      'labelled market-default anchor (same replacement-cost family ' +
+      'for all three); type your own $ per payout to rank on yours. ' +
+      'Stored only in this browser.</p>' + rows +
+      '<button type="button" data-tsa="save-valuation">Save valuations</button>' +
+      '<button type="button" class="tsa-ghost" data-tsa="reset-valuation">Clear mine (back to market defaults)</button>' +
+      '<p style="margin-top:8px"><b>Faction balance (manual)</b> — counted ' +
+      'as liquid only if you type it here; default $0 because not every ' +
+      'faction grants API faction access, so it is never read ' +
+      'automatically. Liquid = on hand + vault + this. Bank money is ' +
+      'never spendable. Stored only in this browser. ' +
+      'Shorthand works: 60M, 500k, 1.5b.<br>$' +
+      '<input type="text" inputmode="text" data-tsa-faction-manual value="' +
+      esc(state.factionManual > 0 ? fmtInt(state.factionManual) : '') +
+      '" placeholder="0 or 60M" style="width:190px"> ' +
+      '<button type="button" data-tsa="save-faction">Save faction balance</button></p>';
+  }
+  function helpHtml() {
+    return '<div class="tsa-setup"><p><b>How to use Market Edge</b></p>' +
+      '<p><b>Long</b> — benefit-block investing: BUY / HOLD / SELL from ' +
+      'block ROI and where the price sits in its year. <b>Swing</b> — ' +
+      'weeks-scale dips. <b>Day</b> — short setups that can beat the ' +
+      '0.1% sell fee. <b>Next</b> — your next blocks ranked by ROI. ' +
+      '<b>All</b> — everything, including muted stocks.</p>' +
+      '<p><b>Next rules:</b> passive blocks you already own never appear ' +
+      'as buys or sells — hold them, selling even 1 share kills the perk ' +
+      '(live 7 days after the block is completed). Spare shares above ' +
+      'your last complete block earn no perk, so sell-to-fund uses ' +
+      'those first; complete blocks are only sold after that, to fund ' +
+      'a block whose ROI beats the blended ROI of the blocks sold, ' +
+      'net of the 0.1% fee and the forgone annual payout. ' +
+      'Affordability is on hand + ' +
+      'vault + your manually entered faction balance (default $0) — bank ' +
+      'money never counts, locked or matured. If nothing is ' +
+      'affordable, Next gives a keep-saving target instead of naming a ' +
+      'block you cannot buy.</p>' +
+      '<p><b>MCS / EVL / CBD</b> pay in energy / happiness / nerve, which ' +
+      'have no single price. Set what one payout is worth to you in ' +
+      'Settings (⚙); until then a market default is used and labelled.</p>' +
+      '<p>Read-only advice — it never trades. Holdings, cash and bank ' +
+      'are read locally via your API key and never leave this browser.</p>' +
+      '<button type="button" class="tsa-ghost" data-tsa="cancel-setup">Done</button></div>';
+  }
   function setupHtml() {
+    if (state.setup === 'help') return helpHtml();
     if (state.setup === 'api') {
       return '<div class="tsa-setup">' +
         '<p><b>Enter your Torn API key.</b> Your Torn ID is grabbed automatically ' +
@@ -1435,7 +1716,7 @@
       const muted = Array.from(state.ignored).sort();
       const estimateOpen = stocks.filter(s => isEstimate(s) && !isMuted(s));
       return '<div class="tsa-setup">' + subscriptionSettingsHtml() +
-        '<p><b>Settings</b></p>' +
+        '<p><b>Settings</b></p>' + valuationSettingsHtml() +
         '<p><b>Bank lock detection</b> — checked automatically on this ' +
         'device from your Torn API key; your balance is never sent to ' +
         'the Market Edge server or stored. Currently: <b>' +
@@ -1452,7 +1733,8 @@
         'unlocked, next blocks below ' +
         (bankIsLocked() ? 'the best offered bank APR' : (bankAprLabel() || 'bank APR')) +
         ' read BUY NEXT · BANK FIRST (best offered term, personal ' +
-        'merit factor self-calibrated locally).</p>' +
+        'merit factor self-calibrated locally). Next-tab affordability ' +
+        'reads on hand + vault + your manually entered faction balance on this device; bank money is never spendable and balances are never stored or sent.</p>' +
         [['auto', 'Auto (detect lock)'],
          ['locked', 'Force locked'], ['unlocked', 'Force unlocked']]
           .map(([mode, label]) => '<button type="button" data-tsa="bank-mode" data-tsa-mode="' + mode + '"' +
@@ -1472,9 +1754,9 @@
         '<button type="button" class="tsa-ghost" data-tsa="reset-pos">Reset panel position</button>' +
         '<button type="button" class="tsa-ghost" data-tsa="cancel-setup">Done</button>' +
         (estimateOpen.length
-          ? '<p style="margin-top:8px">Estimate-benefit stocks (ROI is an upper-bound ' +
-            'estimate; real value depends on your level/stats — e.g. EVL happiness ' +
-            'at high stats):</p><p>' +
+          ? '<p style="margin-top:8px">Estimate-benefit stocks (ROI uses a market ' +
+            'default until you set your own value above; real value depends on ' +
+            'your level/stats — e.g. EVL happiness at high stats):</p><p>' +
             estimateOpen.map(s => '<button type="button" class="tsa-quickmute" data-tsa-mute="' + esc(acrOf(s)) +
               '" title="Mute ' + esc(acrOf(s)) + '">✕ ' + esc(acrOf(s)) + '</button>').join('') + '</p>'
           : '') +
@@ -1490,7 +1772,6 @@
     if (num(p.data_age_minutes) != null) bits.push('data ' + Math.round(num(p.data_age_minutes)) + ' min old');
     if (p.confidence) bits.push('confidence ' + p.confidence);
     if (p.tier) bits.push(p.tier);
-    if (bankAprLabel()) bits.push(bankAprLabel());
     const valuesAt = fmtDateTime(p.values_updated_at);
     bits.push(valuesAt
       ? 'item/bank values ' + valuesAt + (p.values_stale ? ' (stale — refresh failed, showing last good)' : '')
@@ -1552,7 +1833,15 @@
     if (flags.includes('stretched')) why = why.replace(/ — already in the buy zone\.?/, ' — stretched, wait for a dip.');
     if (info.owned >= 1 && sig === 'HOLD') why += ' You own ' + info.owned + ' block' + (info.owned > 1 ? 's' : '') + ' — hold.';
     if (sig === 'AVOID') why += ' Not owned — do not buy here.';
-    if (roi == null && flags.includes('passive')) why = 'Passive utility benefit, price at the ' + Math.round(p365) + 'th pct of its year.';
+    if (isPassive(s)) {
+      const st = info.owned >= 1 ? passiveStatus(s, info) : null;
+      why = 'Passive: ' + (s.benefit_name || 'utility benefit') +
+        (info.owned >= 1
+          ? ' — hold, do not touch; selling even 1 share kills the perk' +
+            (st ? ' (' + st.text + ')' : '') + '.'
+          : ' — first block only, live 7 days after completion; further blocks give nothing.') +
+        ' Price at the ' + Math.round(p365) + 'th pct of its year.';
+    }
     return why;
   }
 
@@ -1606,9 +1895,11 @@
     const owned = info.shares > 0
       ? '<span class="tsa-owned" title="' + fmtInt(info.shares) + ' shares">' + info.owned + ' blk · ' + fmtShares(info.shares) + '</span>' : '';
     const estimate = isEstimate(s);
-    const reason = [tabReason(s, info, sig), (state.tab === 'long' || state.tab === 'all') ? nextText(info) : '',
+    const reason = [tabReason(s, info, sig),
+      (state.tab === 'long' || state.tab === 'all') && !(isPassive(s) && info.owned >= 1) ? nextText(info) : '',
+      hasOwnValuation(s) ? 'ROI at your valuation (' + fmtMoney(payoutValue(s)) + '/payout).' : '',
       sig === 'BUY NEXT · BANK FIRST' ? 'Next block ROI is below ' + bankAprLabel() + ' — fill the bank first (bank lock is auto-detected locally; override in Settings).' : '',
-      estimate ? 'Estimate — value depends on level/stats.' : '',
+      estimate && !hasOwnValuation(s) ? 'Market-default value — set yours in Settings.' : '',
       sig==='SELL' ? sellLotAdvice(info) : '',
       sig==='SELL' && info.totalPl!=null ? 'Selling now nets '+fmtSignedMoney(info.totalPl)+' after 0.1% fee ('+fmtMoney(info.totalFee)+'); break-even $'+fmtPrice(info.breakEven)+'.' : '',
       sig==='SELL' && info.totalPl==null && info.totalFee!=null ? 'Sell fee would be '+fmtMoney(info.totalFee)+' (0.1%).' : '',
@@ -1620,7 +1911,7 @@
       '<span class="tsa-price" title="' + (info.priceLive ? 'Live Torn API price' : 'Server payload price (stale)') + '">$' + fmtPrice(info.price != null ? info.price : s.price) + (info.priceLive ? '' : ' ·stale') + '</span>' + muteBtnHtml(s) + '</div>' +
       '<div class="tsa-reason">' + esc(reason) + '</div>' + lotSummaryHtml(info) + progressHtml(info) +
       '<div class="tsa-tags">' +
-      (num(s.roi_year_pct) != null ? '<span class="tsa-tag">ROI ' + fmtRoi(s.roi_year_pct) + '/yr</span>' : '<span class="tsa-tag">passive</span>') +
+      (info.roi != null ? '<span class="tsa-tag" title="Per payout period first, annualised second; share price $' + fmtPrice(info.price) + '">ROI ' + (info.next && info.next.roiPeriod != null ? fmtRoi(info.next.roiPeriod) + '/' + (info.next.freqDays || '?') + 'd · ' : '') + fmtRoi(info.roi) + '/yr' + (hasOwnValuation(s) ? ' (yours)' : '') + '</span>' : '<span class="tsa-tag">passive</span>') +
       '<span class="tsa-tag">p ' + pctText + '</span>' + buyTag + sellTag + zoneTag(s, sig) +
       (info.lots && info.lots.length>1 ? '<span class="tsa-tag tsa-lotwarn" title="Merging lots blends cost basis and loses lot-level sell flexibility">'+info.lots.length+' lots — merging blends cost, loses lot sell choice</span>' : '') +
       (estimate ? '<span class="tsa-tag tsa-estimate" title="' + esc(s.benefit_note || 'Estimated benefit — real value depends on your level/stats.') + '">⚠ estimate ROI</span>' : '') +
@@ -1634,7 +1925,7 @@
     const tie = (a, b) => {
       if (state.tab === 'swing') return (num(a.s.pct && a.s.pct.p30) ?? 999) - (num(b.s.pct && b.s.pct.p30) ?? 999);
       if (state.tab === 'day') return Math.abs((num(a.s.pct && a.s.pct.p30) ?? 50) - 50) * -1 - Math.abs((num(b.s.pct && b.s.pct.p30) ?? 50) - 50) * -1;
-      return (num(b.s.roi_year_pct) || -Infinity) - (num(a.s.roi_year_pct) || -Infinity);
+      return (b.info.roi == null ? -Infinity : b.info.roi) - (a.info.roi == null ? -Infinity : a.info.roi);
     };
     rows.sort((a, b) => state.sort === 'roi'
       ? (num(b.s.roi_year_pct) || -Infinity) - (num(a.s.roi_year_pct) || -Infinity)
@@ -1673,53 +1964,420 @@
     return html;
   }
 
+  // Next tab (v1.4 rules, Ahmed/Maha 2026-12-22):
+  // - Active blocks rank by ROI at the player's own MCS/EVL/CBD
+  //   valuations (market default until changed). Deterministic
+  //   tiebreak + hysteresis so the top pick does not flap on noise.
+  // - Passive block already owned: out of the ranking entirely,
+  //   never a buy or sell candidate — one fixed hold line.
+  // - Passive not yet owned: unranked first-block list (no ROI is
+  //   invented for a perk); further blocks give nothing.
+  // - Affordability = on hand + vault + manual faction, read locally;
+  //   bank never counts. Nothing affordable = keep-saving
+  //   target, not a block the player cannot buy.
+  // - A sell is only ever suggested to fund a block whose ROI beats
+  //   the blended ROI of the complete blocks sold, net of the 0.1%
+  //   fee and the forgone annual payout. Spare shares above the last
+  //   complete block (owned = 0: the whole holding is spare/storage)
+  //   earn no perk and are sold first; only then complete blocks.
+  //   Passive blocks are never sold; unknown payout = never a
+  //   candidate when a complete block would be sold.
+  function sellToFundOption(target, rows, funds) {
+    if (!target || target.info.next.roi == null || funds == null) return null;
+    const need = target.info.next.cost - funds;
+    if (!(need > 0)) return null;
+    let best = null;
+    for (const r of rows) {
+      const { s: cs, info } = r;
+      if (acrOf(cs) === acrOf(target.s) || isPassive(cs) ||
+          !(info.shares > 0) || !info.req || !(info.price > 0)) continue;
+      // Spare shares first: everything above the last complete
+      // block (req*(2^owned-1) shares) earns no perk/payout, so
+      // selling it loses nothing but the fee. owned = 0 means the
+      // whole holding is spare/storage (e.g. 50,000 shares parked
+      // in a stock) and can fund a buy on its own. Sell only as
+      // many spare shares as the shortfall needs; complete blocks,
+      // largest first, only after the spare runs out.
+      const completeShares = info.req * (Math.pow(2, info.owned) - 1);
+      const spareTotal = Math.max(0, info.shares - completeShares);
+      const netPerShare = info.price * (1 - SELL_FEE_RATE);
+      const spareSold = Math.min(spareTotal, Math.ceil(need / netPerShare));
+      let sellShares = spareSold, blocksSold = 0, blockShares = 0;
+      let proceeds = sellShares * netPerShare;
+      for (let k = info.owned - 1; k >= 0 && proceeds < need; k--) {
+        const block = info.req * Math.pow(2, k);
+        blockShares += block;
+        sellShares += block;
+        blocksSold++;
+        proceeds = sellShares * netPerShare;
+      }
+      if (proceeds < need || info.shares < sellShares) continue;
+      const fee = sellShares * info.price * SELL_FEE_RATE;
+      let forgoneAnnual = 0, blockRoi = null;
+      if (blocksSold > 0) {
+        // No payout value in the payload (and no own valuation)
+        // means the forgone payout is unknown, not zero: scoring
+        // it $0 would pass the fence against anything. Skip.
+        // (Spare-only sales forgo no payout, so no skip there.)
+        const pv = payoutValue(cs);
+        if (!(pv > 0)) continue;
+        const freq = num(cs.freq_days) || 7;
+        forgoneAnnual = blocksSold * pv * 365 / freq;
+        // Blended ROI of the complete blocks sold only: spare
+        // shares carry no payout and stay out of the fence.
+        blockRoi = forgoneAnnual / (blockShares * info.price) * 100;
+        if (!(target.info.next.roi > blockRoi)) continue; // locked-block fence
+      }
+      const targetAnnual = target.info.next.roi / 100 * target.info.next.cost;
+      const annualGain = targetAnnual - forgoneAnnual;
+      if (!(annualGain > fee)) continue;
+      const opt = { acr: acrOf(cs), sellShares, spareSold, blockShares,
+        blocksSold, ownedBlocks: info.owned,
+        wholePosition: sellShares >= info.shares,
+        proceeds, blockRoi, fee, forgone: forgoneAnnual, annualGain };
+      if (!best || opt.annualGain > best.annualGain) best = opt;
+    }
+    return best;
+  }
+
+  // "2 blocks (600,000 shares)" / "50,000 spare shares" /
+  // "1 block + 10,000 spare shares (210,000 shares)"
+  function sellLabel(o) {
+    const blocks = o.blocksSold + (o.blocksSold === 1 ? ' block' : ' blocks');
+    if (!o.blocksSold) return fmtInt(o.spareSold) + ' spare shares';
+    if (!o.spareSold) return blocks + ' (' + fmtInt(o.sellShares) + ' shares)';
+    return blocks + ' + ' + fmtInt(o.spareSold) + ' spare shares (' +
+      fmtInt(o.sellShares) + ' shares)';
+  }
+
   function nextBlockRowsHtml() {
-    const rows = filteredRows().filter(r => r.info.next)
-      .map(r => {
-        const p365 = r.s.pct ? num(r.s.pct.p365) : null;
-        const stretched = (Array.isArray(r.s.flags) && r.s.flags.includes('stretched')) || (p365 != null && p365 > 80);
-        return Object.assign(r, { sig: displaySignal(r.s, 'long', r.info), stretched, p365 });
-      });
-    if (!rows.length) return '<div class="tsa-empty">No next-block data in the current payload.</div>';
-    const byRoi = (a, b) => (b.info.next.roi == null ? -Infinity : b.info.next.roi) - (a.info.next.roi == null ? -Infinity : a.info.next.roi);
+    const all = filteredRows().map(r => {
+      const p365 = r.s.pct ? num(r.s.pct.p365) : null;
+      const stretched = (Array.isArray(r.s.flags) && r.s.flags.includes('stretched')) || (p365 != null && p365 > 80);
+      return Object.assign(r, { sig: displaySignal(r.s, 'long', r.info), stretched, p365 });
+    });
+    const passiveOwned = all.filter(r => isPassive(r.s) && r.info.owned >= 1);
+    const passiveFirst = all.filter(r => isPassive(r.s) && r.info.owned < 1 && r.info.next);
+    const rows = all.filter(r => r.info.next && !isPassive(r.s));
+    if (!rows.length && !passiveOwned.length && !passiveFirst.length) {
+      // A saved Advice filter with no pair to show must not stick:
+      // clear and persist, or the empty list survives reloads
+      // telling the user to click a pill that is not on screen.
+      if (state.nextFilter === 'advise') {
+        state.nextFilter = '';
+        gmSet(K.nextFilter, '');
+      }
+      return '<div class="tsa-empty">No next-block data in the current payload.</div>';
+    }
+    const funds = availableFunds();
+    const byRoi = (a, b) =>
+      ((b.info.next.roi == null ? -Infinity : b.info.next.roi) -
+       (a.info.next.roi == null ? -Infinity : a.info.next.roi)) ||
+      acrOf(a.s).localeCompare(acrOf(b.s)); // deterministic tiebreak
     const ready = rows.filter(r => !r.stretched).sort(byRoi);
     const wait = rows.filter(r => r.stretched).sort(byRoi);
-    const rowHtml = (r, i) => {
+    // Hysteresis: keep last top pick unless beaten by >5% relative.
+    let keptPick = false;
+    if (ready.length > 1 && state.nextPick && state.nextPick.acr) {
+      const idx = ready.findIndex(r => acrOf(r.s) === state.nextPick.acr);
+      if (idx > 0 && ready[idx].info.next.roi != null && ready[0].info.next.roi != null &&
+          ready[0].info.next.roi <= ready[idx].info.next.roi * (1 + NEXT_HYSTERESIS)) {
+        ready.unshift(ready.splice(idx, 1)[0]);
+        keptPick = true;
+      }
+    }
+    if (ready.length && ready[0].info.next.roi != null) {
+      const pick = { acr: acrOf(ready[0].s), roi: ready[0].info.next.roi };
+      if (!state.nextPick || state.nextPick.acr !== pick.acr) {
+        state.nextPick = pick;
+        gmSet(K.nextPick, JSON.stringify(pick));
+      }
+    }
+    const affordable = r => funds != null && r.info.next.cost != null && r.info.next.cost <= funds;
+    // Advice line: buy-next / keep-saving / sell-to-fund fence.
+    // The 15%/yr line labels, it does not silence: Next always names
+    // the best ready block, with its ROI visible, even under the line
+    // — the player judges whether it is worth it.
+    let advice = '';
+    let adviseOpt = null;      // sell-to-fund option clearing the fence
+    let adviseTarget = null;   // block the Advise pill buys
+    let advisePlain = '';      // pill line when no sell clears the fence
+    const topReady = ready[0] || null;
+    const namedBlock = r => acrOf(r.s) + ' block #' + r.info.next.n +
+      (r.info.next.cost != null ? ' at ' + fmtMoney(r.info.next.cost) : '') +
+      ' (' + fmtRoi(r.info.next.roi) + '/yr' +
+      (r.info.next.roi != null && r.info.next.roi < 15 ? ', under the 15%/yr line' : '') +
+      (hasOwnValuation(r.s) ? ', your valuation' : '') + ')';
+    if (funds == null) {
+      advice = (topReady ? 'Best next block: ' + namedBlock(topReady) + '. '
+        : wait.length ? 'No ready next block — best is stretched: ' + namedBlock(wait[0]) + ', wait for a dip. '
+        : 'No ready next block in the current payload. ') +
+        'Affordability unknown — add your Torn API key so Next can read ' +
+        'on hand + vault locally (balances never leave this browser; faction balance is manual in Settings).';
+      adviseTarget = topReady || wait[0] || null;
+      advisePlain = topReady ? 'Best next block: ' + namedBlock(topReady) + ' — affordability unknown until your API key reads on hand + vault locally.'
+        : wait.length ? 'No ready next block — best is stretched: ' + namedBlock(wait[0]) + ', wait for a dip.'
+        : 'No ready next block in the current payload.';
+    } else {
+      const fundsText = 'Liquid ' + fmtMoney(funds) + ' (on hand ' + fmtMoney(state.cash || 0) +
+        ' + vault ' + fmtMoney(state.vault || 0) +
+        ' + faction (manual) ' + fmtMoney(state.factionManual || 0) +
+        '; bank never spendable). ';
+      const buyable = ready.find(r => affordable(r) && r.info.next.roi != null && r.info.next.roi >= 15);
+      if (buyable) {
+        advice = fundsText + 'Buy next: ' + acrOf(buyable.s) + ' block #' + buyable.info.next.n +
+          ' for ' + fmtMoney(buyable.info.next.cost) + ' at ' + fmtRoi(buyable.info.next.roi) +
+          '/yr' + (hasOwnValuation(buyable.s) ? ' (your valuation)' : '') +
+          ', leaving ' + fmtMoney(funds - buyable.info.next.cost) + '.';
+        adviseTarget = buyable;
+        advisePlain = 'Buy next: ' + namedBlock(buyable) +
+          ', leaving ' + fmtMoney(funds - buyable.info.next.cost) + '.';
+      } else if (topReady && topReady.info.next.cost != null &&
+          topReady.info.next.roi != null && topReady.info.next.roi < 15) {
+        // Under the line: name it with the number, no buy/sell push.
+        advice = fundsText + 'Best next block: ' +
+          namedBlock(topReady) + ' — ' +
+          (affordable(topReady)
+            ? 'affordable now, leaving ' + fmtMoney(funds - topReady.info.next.cost) +
+              '; under the line, so your call whether it is worth it.'
+            : 'short ' + fmtMoney(topReady.info.next.cost - funds) +
+              '; under the line, so your call whether to save for it.');
+        advisePlain = 'Best next block: ' + namedBlock(topReady) + ' — ' +
+          (affordable(topReady)
+            ? 'affordable now, leaving ' + fmtMoney(funds - topReady.info.next.cost) + '; under the line, so your call whether it is worth it.'
+            : 'keep saving, short ' + fmtMoney(topReady.info.next.cost - funds) + '; under the line, so your call whether to save for it.');
+      } else if (topReady && topReady.info.next.cost != null &&
+          topReady.info.next.roi != null && topReady.info.next.roi >= 15) {
+        advice = fundsText + 'Keep saving — target ' + acrOf(topReady.s) + ' block #' +
+          topReady.info.next.n + ' at ' + fmtMoney(topReady.info.next.cost) +
+          ' (' + fmtRoi(topReady.info.next.roi) + '/yr); short ' +
+          fmtMoney(topReady.info.next.cost - funds) + '.';
+        advisePlain = 'Keep saving — target ' + namedBlock(topReady) +
+          '; short ' + fmtMoney(topReady.info.next.cost - funds) + '.';
+        const opt = sellToFundOption(topReady, all, funds);
+        if (opt) {
+          adviseOpt = opt; adviseTarget = topReady;
+          advice += ' Only sell-to-fund option clearing the fence: sell ' +
+            sellLabel(opt) + ' of ' + opt.acr + ' (nets ' +
+            fmtMoney(opt.proceeds) + ' after 0.1% fee; ' +
+            (!opt.blocksSold
+              ? 'spare shares only — no complete block sold, no payout lost'
+              : (opt.blocksSold === 1 ? 'that block\'s payout stops ' : 'those blocks\' payouts stop ') +
+                'until restored') + ')' +
+            (opt.blocksSold
+              ? ' — the blocks sold earn ' + fmtRoi(opt.blockRoi) +
+                '/yr blended vs ' + fmtRoi(topReady.info.next.roi) +
+                '/yr and the annual gain covers the ' +
+                'forgone annual payout (' + fmtMoney(opt.forgone) + '/yr) and fee. '
+              : '. ') +
+            'Passive blocks are never sold.' +
+            (opt.wholePosition
+              ? ' Warning: this sells your whole ' + opt.acr +
+                ' position — every share you own.'
+              : '');
+        }
+      } else if (topReady) {
+        advice = fundsText + 'Best next block: ' + namedBlock(topReady) +
+          ' — cost/ROI incomplete in the current payload.';
+        advisePlain = 'Best next block: ' + namedBlock(topReady) +
+          ' — cost/ROI incomplete in the current payload.';
+      } else if (wait.length) {
+        advice = fundsText + 'No ready next block — best is stretched: ' +
+          namedBlock(wait[0]) + ', wait for a dip.';
+        advisePlain = 'No ready next block — best is stretched: ' +
+          namedBlock(wait[0]) + ', wait for a dip.';
+      } else {
+        advice = fundsText + 'No ready next block in the current payload.';
+        advisePlain = 'No ready next block in the current payload.';
+      }
+      if (!adviseTarget) adviseTarget = topReady || wait[0] || null;
+      if (keptPick) advice += ' Top pick kept from last check (challenger within 5% — anti-flap).';
+    }
+    const rowHtml = (r, i, badgeOverride, affOverride) => {
+      if (typeof badgeOverride !== 'string') badgeOverride = null; // Array.map passes the array here
       const { s, info } = r;
+      const aff = typeof affOverride === 'string' ? affOverride
+        : funds == null || info.next.cost == null ? ''
+        : affordable(r) ? ' · <span style="color:#81c784">affordable</span>'
+        : ' · short ' + fmtMoney(info.next.cost - funds);
       return '<div class="tsa-nb-row' + (r.stretched ? ' tsa-wait' : '') + '" data-tsa-open="' + esc(s.acronym || '') + '">' +
         '<span><b style="color:#fff">' + (i + 1) + '. ' + esc(s.acronym || '?') + '</b>' +
         (r.stretched ? '<div class="tsa-nb-sub">stretched p365 ' + Math.round(r.p365) + ' — wait dip</div>' : '') + '</span>' +
         '<span class="tsa-nb-sub">#' + info.next.n + ' · ' + fmtInt(info.next.remaining) + ' sh' + (info.next.partial ? ' left' : '') +
-        (info.shares > 0 ? ' · own ' + info.owned + ' blk' : '') +
-        (isEstimate(s) ? ' · <span style="color:#e8c97a" title="' + esc(s.benefit_note || 'Estimated benefit — real value depends on your level/stats.') + '">⚠ estimate</span>' : '') +
+        (info.shares > 0 ? (info.owned > 0 ? ' · own ' + info.owned + ' blk'
+          : ' · own ' + fmtInt(info.shares) + ' spare sh') : '') +
+        (VALUED[acrOf(s)] ? '<br>' + esc(VALUED[acrOf(s)].unit) + ' / ' + (info.next.freqDays || 7) + 'd · ' + esc(anchorText(s)) : '') +
+        (isEstimate(s) ? ' · <span style="color:#e8c97a" title="' + esc(s.benefit_note || 'Estimated benefit — real value depends on your level/stats.') + '">⚠ ' + (hasOwnValuation(s) ? 'your value' : 'estimate') + '</span>' : '') +
         (info.progress && info.progress.doneShares>0 ? '<br>'+info.progress.pct.toFixed(0)+'% to block · '+fmtInt(info.next.remaining)+' left' : '') +
-        '<br>' + fmtMoney(info.next.cost) + ' remaining</span>' +
-        '<span class="tsa-num" style="color:#81c784;font-weight:700">' + fmtRoi(info.next.roi) + '/yr</span>' +
-        '<span class="tsa-badge tsa-b-' + r.sig.replace(/[^A-Z]/g, '') + '" style="flex:none;width:100%;min-width:0;box-sizing:border-box">' + esc(r.sig) + '</span>' +
+        '<br>' + fmtMoney(info.next.cost) + (typeof affOverride === 'string' ? aff : ' remaining' + aff) + '</span>' +
+        '<span class="tsa-num" style="color:#81c784;font-weight:700" title="Return on capital per payout period, annualised beside it; block price $' + fmtPrice(info.next.blockPrice) + ' at ' + esc(fmtDateTime(state.payload && state.payload.generated_at) || 'payload time') + '">' + (info.next.roiPeriod != null ? fmtRoi(info.next.roiPeriod) + '/' + (info.next.freqDays || '?') + 'd<br><span style="color:#888;font-weight:400">' + fmtRoi(info.next.roi) + '/yr</span>' : fmtRoi(info.next.roi) + '/yr') + '</span>' +
+        '<span class="tsa-badge tsa-b-' + (badgeOverride || r.sig).replace(/[^A-Z]/g, '') + '" style="flex:none;width:100%;min-width:0;box-sizing:border-box">' + esc(badgeOverride || r.sig) + '</span>' +
         muteBtnHtml(s) + '</div>';
     };
+    // Advice pill (Ahmed correction 2026-12-22): the pill beside
+    // "Wait for dip" is just the word "Advice" — no sentence in the
+    // header. It exists only when there is a sell-and-buy pair;
+    // clicking it opens ONE explanation block (sell this, buy
+    // that, funding line, reasoning) and filters the list to the
+    // pair; clicking again closes it. No pair = no pill, just a
+    // short prose line. Reasoning lives behind the pill, not on top.
+    const hasPair = !!(adviseOpt && adviseTarget);
+    if (state.nextFilter === 'advise' && !hasPair &&
+        funds != null && state.holdingsCheckedAt > 0) {
+      // Saved filter, no pair once holdings/money have loaded:
+      // clear + persist so it cannot stick across reloads with no
+      // pill to click. (Not on the first render, before the pair
+      // can be known.)
+      state.nextFilter = '';
+      gmSet(K.nextFilter, '');
+    }
+    const adviseOpen = hasPair && state.nextFilter === 'advise';
+    let fundingLine = '';
+    if (hasPair && funds != null) {
+      const leftover = funds + adviseOpt.proceeds - adviseTarget.info.next.cost;
+      fundingLine = 'Liquid ' + fmtMoneyExact(funds) + ' + sell ' + fmtMoneyExact(adviseOpt.proceeds) +
+        ' − buy ' + fmtMoneyExact(adviseTarget.info.next.cost) + ' = ' +
+        fmtMoneyExact(leftover) + ' left';
+    }
+    let adviseDetail = '';
+    if (adviseOpen) {
+      const o = adviseOpt, t = adviseTarget;
+      const sellBlocks = sellLabel(o);
+      adviseDetail = '<div class="tsa-advise"><div class="tsa-advise-title">Advice</div>' +
+        '<div class="tsa-advise-row"><b>Sell</b><span>' + esc(o.acr) + ' — ' +
+        esc(sellBlocks) + ' · nets ' + fmtMoneyExact(o.proceeds) +
+        ' after 0.1% fee · ' +
+        (o.blocksSold
+          ? 'forgone payout ' + fmtMoneyExact(o.forgone) +
+            '/yr (' + fmtRoi(o.blockRoi) + '/yr blended)'
+          : 'spare shares only — no payout lost') +
+        (o.wholePosition ? ' · ⚠ whole position — every share you own' : '') +
+        '</span></div>' +
+        '<div class="tsa-advise-row"><b>Buy</b><span>' + esc(acrOf(t.s)) +
+        ' block #' + t.info.next.n + ' · ' + fmtMoneyExact(t.info.next.cost) +
+        ' · ' + fmtRoi(t.info.next.roi) + '/yr' +
+        (hasOwnValuation(t.s) ? ' at your valuation' : '') +
+        '</span></div>' +
+        (fundingLine ? '<div class="tsa-advise-row"><span>' + esc(fundingLine) + '</span></div>' : '') +
+        '<div class="tsa-advise-row"><span>Liquid is on hand ' + fmtMoneyExact(state.cash || 0) +
+        ' + vault ' + fmtMoneyExact(state.vault || 0) +
+        ' + faction (manual) ' + fmtMoneyExact(state.factionManual || 0) +
+        '; bank never spendable. ' +
+        (o.blocksSold
+          ? 'Only sell-to-fund option clearing the fence: the blocks sold earn ' +
+            fmtRoi(o.blockRoi) + '/yr blended vs ' +
+            fmtRoi(t.info.next.roi) + '/yr, and the annual gain covers the forgone ' +
+            'annual payout and fee. '
+          : 'Spare shares above your last complete block earn no perk, ' +
+            'so selling them loses no payout. ') +
+        'Passive blocks are never sold.' +
+        (keptPick ? ' Top pick kept from last check (challenger within 5% — anti-flap).' : '') +
+        '</span></div></div>';
+    }
+    const adviseChip = hasPair
+      ? '<button type="button" class="tsa-count tsa-c-advise' +
+        (adviseOpen ? ' tsa-filter-on' : '') +
+        '" data-tsa-nextfilter="advise" title="Show the advised sell + buy pair (click again to clear)">Advice</button>'
+      : '';
+    // Short prose only when there is no pair (and so no pill).
+    const proseLine = hasPair ? '' : (advisePlain || advice);
     let html = '<div class="tsa-summary">' +
       '<button type="button" class="tsa-count tsa-c-buy' + (state.nextFilter === 'ready' ? ' tsa-filter-on' : '') +
         '" data-tsa-nextfilter="ready" title="Show only ready next blocks (click again to clear)">Ready ' + ready.length + '</button>' +
       '<button type="button" class="tsa-count tsa-c-sell' + (state.nextFilter === 'wait' ? ' tsa-filter-on' : '') +
         '" data-tsa-nextfilter="wait" title="Show only stretched, wait-for-dip next blocks (click again to clear)">Wait for dip ' + wait.length + '</button>' +
+      adviseChip +
       (state.ignored.size ? '<span class="tsa-count tsa-c-muted" data-tsa="settings" title="Manage muted stocks">Muted ' + state.ignored.size + ' ⚙</span>' : '') +
       '</div>' +
-      (bankAprLabel()
-        ? '<div class="tsa-banknote">' + esc(bankAprLabel().replace(/^./, c => c.toUpperCase())) + (bankIsLocked()
-          ? ' — plain BUY NEXT: new cash cannot go into the bank until maturity, so bank APR is not compared.'
-          : ' — BUY NEXT · BANK FIRST means the next block is below that APR; fill the bank first.') +
-        (bankMaturityNote(rows) ? ' ' + esc(bankMaturityNote(rows)) : '') +
-        ' Bank lock is auto-detected on this device (override in Settings).</div>' : '') +
+      (proseLine ? '<div class="tsa-advice">' + esc(proseLine) + '</div>' : '') +
+      adviseDetail +
       '<div class="tsa-nb-head"><span>Stock</span><span>Next block</span><span class="tsa-num">ROI/yr</span><span>Signal</span><span></span></div>';
-    const showReady = state.nextFilter !== 'wait';
-    const showWait = state.nextFilter !== 'ready';
-    if (showReady && ready.length) html += '<div class="tsa-group">Next best blocks — not stretched</div>' + ready.map(rowHtml).join('');
-    if (showWait && wait.length) html += '<div class="tsa-group">Stretched — high ROI, wait for dip</div>' +
-      wait.map((r, i) => rowHtml(r, state.nextFilter === 'wait' ? i : ready.length + i)).join('');
-    if ((state.nextFilter === 'ready' && !ready.length) || (state.nextFilter === 'wait' && !wait.length))
-      html += '<div class="tsa-empty">No next blocks in this group. Click the ' +
-        (state.nextFilter === 'ready' ? 'Ready' : 'Wait for dip') + ' label again to clear.</div>';
+    if (adviseOpen) {
+      // Both advised rows, whatever state: the sell candidate may
+      // be at max blocks (no next block, so not in ready/wait) —
+      // look it up in all rows and render it without next-block
+      // fields instead of dropping it.
+      const sellRow = all.find(r => acrOf(r.s) === adviseOpt.acr);
+      // The sell row always describes the SALE (blocks/shares sold,
+      // net proceeds, forgone payout, blended ROI of what is sold) —
+      // never the stock's next block. Rendering the next block here
+      // put "#2 · affordable · 6.0%/yr" under a red SELL badge,
+      // which read as a buy signal on the row marked sell. The
+      // max-blocks shape is the shape in both cases; only the
+      // sub-label differs.
+      const sellRowHtml = '<div class="tsa-nb-row" data-tsa-open="' + esc(adviseOpt.acr) + '">' +
+          '<span><b style="color:#fff">1. ' + esc(adviseOpt.acr) + '</b>' +
+          '<div class="tsa-nb-sub">' + (sellRow && !sellRow.info.next
+            ? 'max blocks' : 'funds the buy') + '</div></span>' +
+          '<span class="tsa-nb-sub">sell ' + esc(sellLabel(adviseOpt)) +
+          (sellRow ? (sellRow.info.owned > 0
+            ? ' · own ' + sellRow.info.owned + ' blk'
+            : ' · own ' + fmtInt(sellRow.info.shares) + ' spare sh') : '') +
+          '<br>nets ' + fmtMoneyExact(adviseOpt.proceeds) + ' after 0.1% fee' +
+          (adviseOpt.blocksSold
+            ? ' · forgone ' + fmtMoneyExact(adviseOpt.forgone) + '/yr'
+            : ' · no payout lost') + '</span>' +
+          '<span class="tsa-num" style="color:#e8c97a;font-weight:700">' +
+          (adviseOpt.blocksSold
+            ? fmtRoi(adviseOpt.blockRoi) + '/yr<br><span style="color:#888;font-weight:400">blended<br>sold</span>'
+            : '—<br><span style="color:#888;font-weight:400">spare<br>shares</span>') + '</span>' +
+          '<span class="tsa-badge tsa-b-SELL" style="flex:none;width:100%;min-width:0;box-sizing:border-box">SELL</span>' +
+          (sellRow ? muteBtnHtml(sellRow.s) : '') + '</div>';
+      html += '<div class="tsa-group">Advice — sell ' + esc(adviseOpt.acr) +
+        ', buy ' + esc(acrOf(adviseTarget.s)) + '</div>' +
+        // Buy row affordability counts the sale: "short $16.3M"
+        // (sale ignored) two lines under "= $48.7M left" (sale
+        // counted) was a number clash. The funding line above owns
+        // the exact leftover; the row just names the frame.
+        sellRowHtml + rowHtml(adviseTarget, 1, 'BUY',
+          ' to buy — <span style="color:#81c784">covered by the sale</span>');
+    } else {
+      const showReady = state.nextFilter !== 'wait';
+      const showWait = state.nextFilter !== 'ready';
+      if (showReady && ready.length) html += '<div class="tsa-group">Next best blocks — not stretched</div>' + ready.map(rowHtml).join('');
+      if (showWait && wait.length) html += '<div class="tsa-group">Stretched — high ROI, wait for dip</div>' +
+        wait.map((r, i) => rowHtml(r, state.nextFilter === 'wait' ? i : ready.length + i)).join('');
+      if ((state.nextFilter === 'ready' && !ready.length) || (state.nextFilter === 'wait' && !wait.length))
+        html += '<div class="tsa-empty">No next blocks in this group. Click the ' +
+          (state.nextFilter === 'ready' ? 'Ready' : 'Wait for dip') + ' label again to clear.</div>';
+    }
+    if (!adviseOpen && passiveFirst.length) {
+      html += '<div class="tsa-group">Passive — first block only (unranked, no ROI invented)</div>' +
+        passiveFirst.map(r => {
+          const st = r.info.next.cost;
+          return '<div class="tsa-nb-row" data-tsa-open="' + esc(r.s.acronym || '') + '">' +
+            '<span><b style="color:#fff">' + esc(r.s.acronym || '?') + '</b></span>' +
+            '<span class="tsa-nb-sub">' + esc(r.s.benefit_name || 'passive perk') +
+            '<br>' + fmtMoney(st) + ' · live 7 days after completion' +
+            (funds != null && st != null ? (st <= funds ? ' · <span style="color:#81c784">affordable</span>' : ' · short ' + fmtMoney(st - funds)) : '') +
+            '</span><span class="tsa-num">passive</span>' +
+            '<span class="tsa-badge tsa-b-HOLD" style="flex:none;width:100%;min-width:0;box-sizing:border-box">FIRST BLOCK</span>' +
+            muteBtnHtml(r.s) + '</div>';
+        }).join('');
+    }
+    if (!adviseOpen && passiveOwned.length) {
+      html += '<div class="tsa-group">Passive owned — hold, do not touch</div>' +
+        passiveOwned.map(r => {
+          const st = passiveStatus(r.s, r.info);
+          return '<div class="tsa-nb-row" data-tsa-open="' + esc(r.s.acronym || '') + '">' +
+            '<span><b style="color:#fff">' + esc(r.s.acronym || '?') + '</b></span>' +
+            '<span class="tsa-nb-sub">' + esc(r.s.benefit_name || 'passive perk') +
+            (st ? '<br>' + esc(st.text) : '') +
+            '<br>selling even 1 share kills the perk</span>' +
+            '<span class="tsa-num">passive</span>' +
+            '<span class="tsa-badge tsa-b-HOLD" style="flex:none;width:100%;min-width:0;box-sizing:border-box">HOLD</span>' +
+            muteBtnHtml(r.s) + '</div>';
+        }).join('');
+    }
+    // Bank note once, at the BOTTOM of Next only (brief Eleven) —
+    // no persistent top banner duplicating it.
+    if (bankAprLabel()) {
+      html += '<div class="tsa-banknote">' + esc(bankAprLabel().replace(/^./, c => c.toUpperCase())) + (bankIsLocked()
+        ? ' — plain BUY NEXT: new cash cannot go into the bank until maturity, so bank APR is not compared. Bank money is never counted as liquid.'
+        : ' — BUY NEXT · BANK FIRST means the next block is below that APR; fill the bank first. Bank money is never counted as liquid.') +
+        (bankMaturityNote(rows) ? ' ' + esc(bankMaturityNote(rows)) : '') +
+        ' Bank lock is auto-detected on this device (override in Settings).</div>';
+    }
     return html;
   }
 
@@ -1811,7 +2469,7 @@
     else if (state.sigFilter === 'SELL' || state.sigFilter === 'AVOID') state.sigFilter = 'SELL/AVOID';
     if (!['BUY', 'HOLD', 'SELL/AVOID'].includes(state.sigFilter)) state.sigFilter = '';
     state.nextFilter = String(await gmGet(K.nextFilter, '') || '');
-    if (!['ready', 'wait'].includes(state.nextFilter)) state.nextFilter = '';
+    if (!['ready', 'wait', 'advise'].includes(state.nextFilter)) state.nextFilter = '';
     state.bankMode = String(await gmGet(K.bankMode, '') || '');
     // Migrate old modes: full/auto3 meant "ignore bank APR" -> locked;
     // notfull -> unlocked.
@@ -1836,6 +2494,15 @@
       state.bankCheckedAt = Number(bd.at) || 0;
       state.bankRatesCheckedAt = Number(bd.ratesAt) || 0;
     }
+    const val = parseStored(await gmGet(K.valuation, null), null);
+    if (val && typeof val === 'object') {
+      for (const acr of Object.keys(VALUED)) {
+        if (num(val[acr]) > 0) state.valuation[acr] = num(val[acr]);
+      }
+    }
+    state.factionManual = Math.max(0, num(await gmGet(K.factionManual, 0)) || 0);
+    const pick = parseStored(await gmGet(K.nextPick, null), null);
+    if (pick && pick.acr) state.nextPick = { acr: String(pick.acr).toUpperCase(), roi: num(pick.roi) };
     state.payload = parseStored(await gmGet(K.payload, null), null);
     if (state.payload && !Array.isArray(state.payload.stocks)) state.payload = null;
     render(); // instant render from cache, refresh in background
