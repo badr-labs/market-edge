@@ -1378,7 +1378,7 @@
       panel = document.createElement('section');
       panel.id = 'tsa-panel';
       panel.innerHTML =
-        '<div class="tsa-head"><span class="tsa-title">Market Edge v' + VERSION + '</span>' +
+        '<div class="tsa-head"><span class="tsa-title">Market Edge</span>' +
         '<button type="button" data-tsa="help" title="How to use Market Edge">?</button>' +
         '<button type="button" data-tsa="settings" title="Settings — valuations, bank, skipped/muted stocks">⚙</button>' +
         '<button type="button" data-tsa="refresh" title="Refresh now (forces fresh signals, holdings and live prices)">↻</button>' +
@@ -1675,10 +1675,12 @@
       '<b>All</b> — everything, including muted stocks.</p>' +
       '<p><b>Next rules:</b> passive blocks you already own never appear ' +
       'as buys or sells — hold them, selling even 1 share kills the perk ' +
-      '(live 7 days after the block is completed). Complete blocks are ' +
-      'only ever sold to fund a block whose ROI beats the blended ROI ' +
-      'of the blocks sold, net of the 0.1% fee and the forgone annual ' +
-      'payout. Affordability is on hand + ' +
+      '(live 7 days after the block is completed). Spare shares above ' +
+      'your last complete block earn no perk, so sell-to-fund uses ' +
+      'those first; complete blocks are only sold after that, to fund ' +
+      'a block whose ROI beats the blended ROI of the blocks sold, ' +
+      'net of the 0.1% fee and the forgone annual payout. ' +
+      'Affordability is on hand + ' +
       'vault + your manually entered faction balance (default $0) — bank ' +
       'money never counts, locked or matured. If nothing is ' +
       'affordable, Next gives a keep-saving target instead of naming a ' +
@@ -1975,8 +1977,11 @@
   //   target, not a block the player cannot buy.
   // - A sell is only ever suggested to fund a block whose ROI beats
   //   the blended ROI of the complete blocks sold, net of the 0.1%
-  //   fee and the forgone annual payout. Partial blocks and passive
-  //   blocks are never sold; unknown payout = never a candidate.
+  //   fee and the forgone annual payout. Spare shares above the last
+  //   complete block (owned = 0: the whole holding is spare/storage)
+  //   earn no perk and are sold first; only then complete blocks.
+  //   Passive blocks are never sold; unknown payout = never a
+  //   candidate when a complete block would be sold.
   function sellToFundOption(target, rows, funds) {
     if (!target || target.info.next.roi == null || funds == null) return null;
     const need = target.info.next.cost - funds;
@@ -1984,43 +1989,65 @@
     let best = null;
     for (const r of rows) {
       const { s: cs, info } = r;
-      if (acrOf(cs) === acrOf(target.s) || isPassive(cs) || info.owned < 1 || !info.req || info.price == null) continue;
-      if (info.next && info.next.partial) continue; // partial progress is never sold
-      // Complete blocks only, largest first: sell whole increments
-      // (top block req*2^(owned-1), then the next one down, ...) and
-      // stop as soon as the shortfall is covered — e.g. sell 2 blocks
-      // of TCT when one block does not cover the need. Never a
-      // partial block. Each block sold forgoes its full annual
-      // payout until restored, so compare annual benefit gained vs
-      // annual benefit lost, not one payout.
-      let sellShares = 0, blocksSold = 0, proceeds = 0;
+      if (acrOf(cs) === acrOf(target.s) || isPassive(cs) ||
+          !(info.shares > 0) || !info.req || !(info.price > 0)) continue;
+      // Spare shares first: everything above the last complete
+      // block (req*(2^owned-1) shares) earns no perk/payout, so
+      // selling it loses nothing but the fee. owned = 0 means the
+      // whole holding is spare/storage (e.g. 50,000 shares parked
+      // in a stock) and can fund a buy on its own. Sell only as
+      // many spare shares as the shortfall needs; complete blocks,
+      // largest first, only after the spare runs out.
+      const completeShares = info.req * (Math.pow(2, info.owned) - 1);
+      const spareTotal = Math.max(0, info.shares - completeShares);
+      const netPerShare = info.price * (1 - SELL_FEE_RATE);
+      const spareSold = Math.min(spareTotal, Math.ceil(need / netPerShare));
+      let sellShares = spareSold, blocksSold = 0, blockShares = 0;
+      let proceeds = sellShares * netPerShare;
       for (let k = info.owned - 1; k >= 0 && proceeds < need; k--) {
-        sellShares += info.req * Math.pow(2, k);
+        const block = info.req * Math.pow(2, k);
+        blockShares += block;
+        sellShares += block;
         blocksSold++;
-        proceeds = sellShares * info.price * (1 - SELL_FEE_RATE);
+        proceeds = sellShares * netPerShare;
       }
       if (proceeds < need || info.shares < sellShares) continue;
-      // No payout value in the payload (and no own valuation) means
-      // the forgone payout is unknown, not zero: scoring it $0
-      // would pass the fence against anything. Skip the candidate.
-      const pv = payoutValue(cs);
-      if (!(pv > 0)) continue;
       const fee = sellShares * info.price * SELL_FEE_RATE;
-      const freq = num(cs.freq_days) || 7;
-      const forgoneAnnual = blocksSold * pv * 365 / freq;
-      // Blended ROI of the blocks sold: annual payout forgone over
-      // their current value (single top block = roi / 2^(owned-1)).
-      const blockRoi = sellShares > 0 && info.price > 0
-        ? forgoneAnnual / (sellShares * info.price) * 100 : null;
-      if (blockRoi == null || !(target.info.next.roi > blockRoi)) continue; // locked-block fence
+      let forgoneAnnual = 0, blockRoi = null;
+      if (blocksSold > 0) {
+        // No payout value in the payload (and no own valuation)
+        // means the forgone payout is unknown, not zero: scoring
+        // it $0 would pass the fence against anything. Skip.
+        // (Spare-only sales forgo no payout, so no skip there.)
+        const pv = payoutValue(cs);
+        if (!(pv > 0)) continue;
+        const freq = num(cs.freq_days) || 7;
+        forgoneAnnual = blocksSold * pv * 365 / freq;
+        // Blended ROI of the complete blocks sold only: spare
+        // shares carry no payout and stay out of the fence.
+        blockRoi = forgoneAnnual / (blockShares * info.price) * 100;
+        if (!(target.info.next.roi > blockRoi)) continue; // locked-block fence
+      }
       const targetAnnual = target.info.next.roi / 100 * target.info.next.cost;
       const annualGain = targetAnnual - forgoneAnnual;
       if (!(annualGain > fee)) continue;
-      const opt = { acr: acrOf(cs), sellShares, blocksSold, ownedBlocks: info.owned,
-        wholePosition: blocksSold >= info.owned, proceeds, blockRoi, fee, forgone: forgoneAnnual, annualGain };
+      const opt = { acr: acrOf(cs), sellShares, spareSold, blockShares,
+        blocksSold, ownedBlocks: info.owned,
+        wholePosition: sellShares >= info.shares,
+        proceeds, blockRoi, fee, forgone: forgoneAnnual, annualGain };
       if (!best || opt.annualGain > best.annualGain) best = opt;
     }
     return best;
+  }
+
+  // "2 blocks (600,000 shares)" / "50,000 spare shares" /
+  // "1 block + 10,000 spare shares (210,000 shares)"
+  function sellLabel(o) {
+    const blocks = o.blocksSold + (o.blocksSold === 1 ? ' block' : ' blocks');
+    if (!o.blocksSold) return fmtInt(o.spareSold) + ' spare shares';
+    if (!o.spareSold) return blocks + ' (' + fmtInt(o.sellShares) + ' shares)';
+    return blocks + ' + ' + fmtInt(o.spareSold) + ' spare shares (' +
+      fmtInt(o.sellShares) + ' shares)';
   }
 
   function nextBlockRowsHtml() {
@@ -2131,18 +2158,22 @@
         if (opt) {
           adviseOpt = opt; adviseTarget = topReady;
           advice += ' Only sell-to-fund option clearing the fence: sell ' +
-            opt.blocksSold + (opt.blocksSold === 1 ? ' block (' : ' blocks (') +
-            fmtShares(opt.sellShares) + ' shares) of ' + opt.acr + ' (nets ' +
+            sellLabel(opt) + ' of ' + opt.acr + ' (nets ' +
             fmtMoney(opt.proceeds) + ' after 0.1% fee; ' +
-            (opt.blocksSold === 1 ? 'that block\'s payout stops ' : 'those blocks\' payouts stop ') +
-            'until restored) — the blocks sold earn ' + fmtRoi(opt.blockRoi) +
-            '/yr blended vs ' + fmtRoi(topReady.info.next.roi) +
-            '/yr and the annual gain covers the ' +
-            'forgone annual payout (' + fmtMoney(opt.forgone) + '/yr) and fee. ' +
+            (!opt.blocksSold
+              ? 'spare shares only — no complete block sold, no payout lost'
+              : (opt.blocksSold === 1 ? 'that block\'s payout stops ' : 'those blocks\' payouts stop ') +
+                'until restored') + ')' +
+            (opt.blocksSold
+              ? ' — the blocks sold earn ' + fmtRoi(opt.blockRoi) +
+                '/yr blended vs ' + fmtRoi(topReady.info.next.roi) +
+                '/yr and the annual gain covers the ' +
+                'forgone annual payout (' + fmtMoney(opt.forgone) + '/yr) and fee. '
+              : '. ') +
             'Passive blocks are never sold.' +
             (opt.wholePosition
               ? ' Warning: this sells your whole ' + opt.acr +
-                ' position — every block you own, not just the top one.'
+                ' position — every share you own.'
               : '');
         }
       } else if (topReady) {
@@ -2210,14 +2241,16 @@
     let adviseDetail = '';
     if (adviseOpen) {
       const o = adviseOpt, t = adviseTarget;
-      const sellBlocks = o.blocksSold + (o.blocksSold === 1 ? ' block (' : ' blocks (') +
-        fmtInt(o.sellShares) + ' shares)';
+      const sellBlocks = sellLabel(o);
       adviseDetail = '<div class="tsa-advise"><div class="tsa-advise-title">Advice</div>' +
         '<div class="tsa-advise-row"><b>Sell</b><span>' + esc(o.acr) + ' — ' +
         esc(sellBlocks) + ' · nets ' + fmtMoneyExact(o.proceeds) +
-        ' after 0.1% fee · forgone payout ' + fmtMoneyExact(o.forgone) +
-        '/yr (' + fmtRoi(o.blockRoi) + '/yr blended)' +
-        (o.wholePosition ? ' · ⚠ whole position — every block you own' : '') +
+        ' after 0.1% fee · ' +
+        (o.blocksSold
+          ? 'forgone payout ' + fmtMoneyExact(o.forgone) +
+            '/yr (' + fmtRoi(o.blockRoi) + '/yr blended)'
+          : 'spare shares only — no payout lost') +
+        (o.wholePosition ? ' · ⚠ whole position — every share you own' : '') +
         '</span></div>' +
         '<div class="tsa-advise-row"><b>Buy</b><span>' + esc(acrOf(t.s)) +
         ' block #' + t.info.next.n + ' · ' + fmtMoneyExact(t.info.next.cost) +
@@ -2229,9 +2262,13 @@
         ' + vault ' + fmtMoneyExact(state.vault || 0) +
         ' + faction (manual) ' + fmtMoneyExact(state.factionManual || 0) +
         '; bank never spendable. Only sell-to-fund option clearing the fence: ' +
-        'the blocks sold earn ' + fmtRoi(o.blockRoi) + '/yr blended vs ' +
-        fmtRoi(t.info.next.roi) + '/yr, and the annual gain covers the forgone ' +
-        'annual payout and fee. Passive blocks are never sold.' +
+        (o.blocksSold
+          ? 'the blocks sold earn ' + fmtRoi(o.blockRoi) + '/yr blended vs ' +
+            fmtRoi(t.info.next.roi) + '/yr, and the annual gain covers the forgone ' +
+            'annual payout and fee. '
+          : 'spare shares above your last complete block earn no perk, ' +
+            'so selling them loses no payout. ') +
+        'Passive blocks are never sold.' +
         (keptPick ? ' Top pick kept from last check (challenger within 5% — anti-flap).' : '') +
         '</span></div></div>';
     }
@@ -2270,14 +2307,16 @@
           '<span><b style="color:#fff">1. ' + esc(adviseOpt.acr) + '</b>' +
           '<div class="tsa-nb-sub">' + (sellRow && !sellRow.info.next
             ? 'max blocks' : 'funds the buy') + '</div></span>' +
-          '<span class="tsa-nb-sub">sell ' + adviseOpt.blocksSold +
-          (adviseOpt.blocksSold === 1 ? ' block (' : ' blocks (') +
-          fmtInt(adviseOpt.sellShares) + ' shares)' +
+          '<span class="tsa-nb-sub">sell ' + esc(sellLabel(adviseOpt)) +
           (sellRow ? ' · own ' + sellRow.info.owned + ' blk' : '') +
           '<br>nets ' + fmtMoneyExact(adviseOpt.proceeds) + ' after 0.1% fee' +
-          ' · forgone ' + fmtMoneyExact(adviseOpt.forgone) + '/yr</span>' +
+          (adviseOpt.blocksSold
+            ? ' · forgone ' + fmtMoneyExact(adviseOpt.forgone) + '/yr'
+            : ' · no payout lost') + '</span>' +
           '<span class="tsa-num" style="color:#e8c97a;font-weight:700">' +
-          fmtRoi(adviseOpt.blockRoi) + '/yr<br><span style="color:#888;font-weight:400">blended<br>sold</span></span>' +
+          (adviseOpt.blocksSold
+            ? fmtRoi(adviseOpt.blockRoi) + '/yr<br><span style="color:#888;font-weight:400">blended<br>sold</span>'
+            : 'spare<br><span style="color:#888;font-weight:400">no payout<br>lost</span>') + '</span>' +
           '<span class="tsa-badge tsa-b-SELL" style="flex:none;width:100%;min-width:0;box-sizing:border-box">SELL</span>' +
           (sellRow ? muteBtnHtml(sellRow.s) : '') + '</div>';
       html += '<div class="tsa-group">Advice — sell ' + esc(adviseOpt.acr) +
