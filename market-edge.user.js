@@ -1979,25 +1979,32 @@
       const { s: cs, info } = r;
       if (acrOf(cs) === acrOf(target.s) || isPassive(cs) || info.owned < 1 || !info.req || info.price == null) continue;
       if (info.next && info.next.partial) continue; // partial progress is never sold
-      const blockShares = info.req * Math.pow(2, info.owned - 1); // top complete block
-      if (info.shares < blockShares) continue;
-      // Sell only enough shares to cover the shortfall — but any sale
-      // out of the top block drops that increment, so its full annual
-      // payout is forgone until the block is restored. Compare annual
-      // benefit gained vs annual benefit lost, not one payout.
-      const sellShares = Math.min(blockShares,
-        Math.ceil(need / (info.price * (1 - SELL_FEE_RATE))));
-      const proceeds = sellShares * info.price * (1 - SELL_FEE_RATE);
-      if (proceeds < need) continue;
-      const blockRoi = info.roi == null ? null : info.roi / Math.pow(2, info.owned - 1);
-      if (blockRoi == null || !(target.info.next.roi > blockRoi)) continue; // locked-block fence
+      // Complete blocks only, largest first: sell whole increments
+      // (top block req*2^(owned-1), then the next one down, ...) and
+      // stop as soon as the shortfall is covered — e.g. sell 2 blocks
+      // of TCT when one block does not cover the need. Never a
+      // partial block. Each block sold forgoes its full annual
+      // payout until restored, so compare annual benefit gained vs
+      // annual benefit lost, not one payout.
+      let sellShares = 0, blocksSold = 0, proceeds = 0;
+      for (let k = info.owned - 1; k >= 0 && proceeds < need; k--) {
+        sellShares += info.req * Math.pow(2, k);
+        blocksSold++;
+        proceeds = sellShares * info.price * (1 - SELL_FEE_RATE);
+      }
+      if (proceeds < need || info.shares < sellShares) continue;
       const fee = sellShares * info.price * SELL_FEE_RATE;
       const freq = num(cs.freq_days) || 7;
-      const forgoneAnnual = (payoutValue(cs) || 0) * 365 / freq;
+      const forgoneAnnual = blocksSold * (payoutValue(cs) || 0) * 365 / freq;
+      // Blended ROI of the blocks sold: annual payout forgone over
+      // their current value (single top block = roi / 2^(owned-1)).
+      const blockRoi = sellShares > 0 && info.price > 0
+        ? forgoneAnnual / (sellShares * info.price) * 100 : null;
+      if (blockRoi == null || !(target.info.next.roi > blockRoi)) continue; // locked-block fence
       const targetAnnual = target.info.next.roi / 100 * target.info.next.cost;
       const annualGain = targetAnnual - forgoneAnnual;
       if (!(annualGain > fee)) continue;
-      const opt = { acr: acrOf(cs), sellShares, blockShares, ownedBlocks: info.owned, proceeds, blockRoi, fee, forgone: forgoneAnnual, annualGain };
+      const opt = { acr: acrOf(cs), sellShares, blocksSold, ownedBlocks: info.owned, proceeds, blockRoi, fee, forgone: forgoneAnnual, annualGain };
       if (!best || opt.annualGain > best.annualGain) best = opt;
     }
     return best;
@@ -2101,8 +2108,10 @@
         if (opt) {
           adviseOpt = opt; adviseTarget = topReady;
           advice += ' Only sell-to-fund option clearing the fence: sell ' +
-            fmtShares(opt.sellShares) + ' ' + opt.acr + ' shares (nets ' +
-            fmtMoney(opt.proceeds) + ' after 0.1% fee; that block\'s payout stops ' +
+            opt.blocksSold + (opt.blocksSold === 1 ? ' block (' : ' blocks (') +
+            fmtShares(opt.sellShares) + ' shares) of ' + opt.acr + ' (nets ' +
+            fmtMoney(opt.proceeds) + ' after 0.1% fee; ' +
+            (opt.blocksSold === 1 ? 'that block\'s payout stops ' : 'those blocks\' payouts stop ') +
             'until restored) — it earns ' + fmtRoi(opt.blockRoi) + '/yr vs ' +
             fmtRoi(topReady.info.next.roi) + '/yr and the annual gain covers the ' +
             'forgone annual payout (' + fmtMoney(opt.forgone) + '/yr) and fee. ' +
@@ -2148,10 +2157,8 @@
     let adviseHtml = '';
     if (adviseOpt && adviseTarget) {
       const o = adviseOpt, t = adviseTarget;
-      const sellBlocks = o.sellShares >= o.blockShares
-        ? '1 block (' + fmtInt(o.sellShares) + ' shares)'
-        : fmtInt(o.sellShares) + ' of ' + fmtInt(o.blockShares) +
-          ' shares (top block #' + o.ownedBlocks + ')';
+      const sellBlocks = o.blocksSold + (o.blocksSold === 1 ? ' block (' : ' blocks (') +
+        fmtInt(o.sellShares) + ' shares)';
       adviseHtml = '<div class="tsa-advise"><div class="tsa-advise-title">Advise</div>' +
         '<div class="tsa-advise-row"><b>Sell</b><span>' + esc(o.acr) + ' — ' +
         esc(sellBlocks) + ' · nets ' + fmtMoney(o.proceeds) +
