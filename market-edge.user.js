@@ -197,6 +197,10 @@
     return '$' + Math.round(n);
   };
   const fmtRoi = v => { const n = num(v); return n == null ? '—' : n.toFixed(1) + '%'; };
+  // Full dollars for arithmetic lines (funding): rounded millions
+  // do not add up at small numbers (1.2M + 439.6k - 1.6M != 129.6k
+  // on screen), so every term and the result print exact.
+  const fmtMoneyExact = v => { const n = num(v); return n == null ? '—' : '$' + Math.round(n).toLocaleString('en-US'); };
   // Money typed by the player: plain digits with/without commas, or
   // k/m/b shorthand in either case (60M -> 60000000, 1.5b -> 1.5e9).
   // Empty means 0 (clear). Anything unparseable returns null so the
@@ -2028,8 +2032,16 @@
     const passiveOwned = all.filter(r => isPassive(r.s) && r.info.owned >= 1);
     const passiveFirst = all.filter(r => isPassive(r.s) && r.info.owned < 1 && r.info.next);
     const rows = all.filter(r => r.info.next && !isPassive(r.s));
-    if (!rows.length && !passiveOwned.length && !passiveFirst.length)
+    if (!rows.length && !passiveOwned.length && !passiveFirst.length) {
+      // A saved Advice filter with no pair to show must not stick:
+      // clear and persist, or the empty list survives reloads
+      // telling the user to click a pill that is not on screen.
+      if (state.nextFilter === 'advise') {
+        state.nextFilter = '';
+        gmSet(K.nextFilter, '');
+      }
       return '<div class="tsa-empty">No next-block data in the current payload.</div>';
+    }
     const funds = availableFunds();
     const byRoi = (a, b) =>
       ((b.info.next.roi == null ? -Infinity : b.info.next.roi) -
@@ -2150,7 +2162,8 @@
       if (!adviseTarget) adviseTarget = topReady || wait[0] || null;
       if (keptPick) advice += ' Top pick kept from last check (challenger within 5% — anti-flap).';
     }
-    const rowHtml = (r, i) => {
+    const rowHtml = (r, i, badgeOverride) => {
+      if (typeof badgeOverride !== 'string') badgeOverride = null; // Array.map passes the array here
       const { s, info } = r;
       const aff = funds == null || info.next.cost == null ? ''
         : affordable(r) ? ' · <span style="color:#81c784">affordable</span>'
@@ -2165,66 +2178,69 @@
         (info.progress && info.progress.doneShares>0 ? '<br>'+info.progress.pct.toFixed(0)+'% to block · '+fmtInt(info.next.remaining)+' left' : '') +
         '<br>' + fmtMoney(info.next.cost) + ' remaining' + aff + '</span>' +
         '<span class="tsa-num" style="color:#81c784;font-weight:700" title="Return on capital per payout period, annualised beside it; block price $' + fmtPrice(info.next.blockPrice) + ' at ' + esc(fmtDateTime(state.payload && state.payload.generated_at) || 'payload time') + '">' + (info.next.roiPeriod != null ? fmtRoi(info.next.roiPeriod) + '/' + (info.next.freqDays || '?') + 'd<br><span style="color:#888;font-weight:400">' + fmtRoi(info.next.roi) + '/yr</span>' : fmtRoi(info.next.roi) + '/yr') + '</span>' +
-        '<span class="tsa-badge tsa-b-' + r.sig.replace(/[^A-Z]/g, '') + '" style="flex:none;width:100%;min-width:0;box-sizing:border-box">' + esc(r.sig) + '</span>' +
+        '<span class="tsa-badge tsa-b-' + (badgeOverride || r.sig).replace(/[^A-Z]/g, '') + '" style="flex:none;width:100%;min-width:0;box-sizing:border-box">' + esc(badgeOverride || r.sig) + '</span>' +
         muteBtnHtml(s) + '</div>';
     };
-    // Advise chip (Ahmed correction 2026-12-22): a pill beside
-    // "Wait for dip", NOT a box under the list. Clicking it filters
-    // the list to the advised pair only — the sell stock and the
-    // buy stock. The chip carries the funding line: liquid through
-    // to leftover (sell clears the fence / affordable buy) or gap
-    // (keep saving). Detail rows show only while the filter is on.
-    const advisePair = [];
-    if (adviseOpt) advisePair.push(adviseOpt.acr);
-    if (adviseTarget && !advisePair.includes(acrOf(adviseTarget.s)))
-      advisePair.push(acrOf(adviseTarget.s));
+    // Advice pill (Ahmed correction 2026-12-22): the pill beside
+    // "Wait for dip" is just the word "Advice" — no sentence in the
+    // header. It exists only when there is a sell-and-buy pair;
+    // clicking it opens ONE explanation block (sell this, buy
+    // that, funding line, reasoning) and filters the list to the
+    // pair; clicking again closes it. No pair = no pill, just a
+    // short prose line. Reasoning lives behind the pill, not on top.
+    const hasPair = !!(adviseOpt && adviseTarget);
+    if (state.nextFilter === 'advise' && !hasPair &&
+        funds != null && state.holdingsCheckedAt > 0) {
+      // Saved filter, no pair once holdings/money have loaded:
+      // clear + persist so it cannot stick across reloads with no
+      // pill to click. (Not on the first render, before the pair
+      // can be known.)
+      state.nextFilter = '';
+      gmSet(K.nextFilter, '');
+    }
+    const adviseOpen = hasPair && state.nextFilter === 'advise';
     let fundingLine = '';
-    if (adviseOpt && adviseTarget && funds != null) {
+    if (hasPair && funds != null) {
       const leftover = funds + adviseOpt.proceeds - adviseTarget.info.next.cost;
-      fundingLine = 'Liquid ' + fmtMoney(funds) + ' + sell ' + fmtMoney(adviseOpt.proceeds) +
-        ' − buy ' + fmtMoney(adviseTarget.info.next.cost) + ' = ' +
-        fmtMoney(leftover) + ' left';
-    } else if (adviseTarget && funds != null && adviseTarget.info.next.cost != null) {
-      const diff = funds - adviseTarget.info.next.cost;
-      fundingLine = diff >= 0
-        ? 'Liquid ' + fmtMoney(funds) + ' − buy ' + fmtMoney(adviseTarget.info.next.cost) +
-          ' = ' + fmtMoney(diff) + ' left'
-        : 'Liquid ' + fmtMoney(funds) + ' · gap ' + fmtMoney(-diff) +
-          ' to ' + acrOf(adviseTarget.s) + ' block #' + adviseTarget.info.next.n;
+      fundingLine = 'Liquid ' + fmtMoneyExact(funds) + ' + sell ' + fmtMoneyExact(adviseOpt.proceeds) +
+        ' − buy ' + fmtMoneyExact(adviseTarget.info.next.cost) + ' = ' +
+        fmtMoneyExact(leftover) + ' left';
     }
     let adviseDetail = '';
-    if (state.nextFilter === 'advise' && adviseOpt && adviseTarget) {
+    if (adviseOpen) {
       const o = adviseOpt, t = adviseTarget;
       const sellBlocks = o.blocksSold + (o.blocksSold === 1 ? ' block (' : ' blocks (') +
         fmtInt(o.sellShares) + ' shares)';
-      adviseDetail = '<div class="tsa-advise"><div class="tsa-advise-title">Advise</div>' +
+      adviseDetail = '<div class="tsa-advise"><div class="tsa-advise-title">Advice</div>' +
         '<div class="tsa-advise-row"><b>Sell</b><span>' + esc(o.acr) + ' — ' +
-        esc(sellBlocks) + ' · nets ' + fmtMoney(o.proceeds) +
-        ' after 0.1% fee · forgone payout ' + fmtMoney(o.forgone) +
+        esc(sellBlocks) + ' · nets ' + fmtMoneyExact(o.proceeds) +
+        ' after 0.1% fee · forgone payout ' + fmtMoneyExact(o.forgone) +
         '/yr (' + fmtRoi(o.blockRoi) + '/yr blended)' +
         (o.wholePosition ? ' · ⚠ whole position — every block you own' : '') +
         '</span></div>' +
         '<div class="tsa-advise-row"><b>Buy</b><span>' + esc(acrOf(t.s)) +
-        ' block #' + t.info.next.n + ' · ' + fmtMoney(t.info.next.cost) +
+        ' block #' + t.info.next.n + ' · ' + fmtMoneyExact(t.info.next.cost) +
         ' · ' + fmtRoi(t.info.next.roi) + '/yr' +
         (hasOwnValuation(t.s) ? ' at your valuation' : '') +
         '</span></div>' +
         (fundingLine ? '<div class="tsa-advise-row"><span>' + esc(fundingLine) + '</span></div>' : '') +
-        '</div>';
-    } else if (state.nextFilter === 'advise' && advisePlain) {
-      adviseDetail = '<div class="tsa-advise"><div class="tsa-advise-title">Advise</div>' +
-        '<div class="tsa-advise-row"><span>' + esc(advisePlain) + '</span></div>' +
-        (fundingLine ? '<div class="tsa-advise-row"><span>' + esc(fundingLine) + '</span></div>' : '') +
-        '</div>';
+        '<div class="tsa-advise-row"><span>Liquid is on hand ' + fmtMoneyExact(state.cash || 0) +
+        ' + vault ' + fmtMoneyExact(state.vault || 0) +
+        ' + faction (manual) ' + fmtMoneyExact(state.factionManual || 0) +
+        '; bank never spendable. Only sell-to-fund option clearing the fence: ' +
+        'the blocks sold earn ' + fmtRoi(o.blockRoi) + '/yr blended vs ' +
+        fmtRoi(t.info.next.roi) + '/yr, and the annual gain covers the forgone ' +
+        'annual payout and fee. Passive blocks are never sold.' +
+        (keptPick ? ' Top pick kept from last check (challenger within 5% — anti-flap).' : '') +
+        '</span></div></div>';
     }
-    const adviseChip = advisePair.length
+    const adviseChip = hasPair
       ? '<button type="button" class="tsa-count tsa-c-advise' +
-        (state.nextFilter === 'advise' ? ' tsa-filter-on' : '') +
-        '" data-tsa-nextfilter="advise" title="Show only the advised ' +
-        (adviseOpt ? 'sell + buy pair' : 'stock') + ' (click again to clear)">Advise' +
-        (adviseOpt ? ' ' + esc(adviseOpt.acr) + ' → ' + esc(acrOf(adviseTarget.s)) : '') +
-        (fundingLine ? ' · ' + esc(fundingLine) : '') + '</button>'
+        (adviseOpen ? ' tsa-filter-on' : '') +
+        '" data-tsa-nextfilter="advise" title="Show the advised sell + buy pair (click again to clear)">Advice</button>'
       : '';
+    // Short prose only when there is no pair (and so no pill).
+    const proseLine = hasPair ? '' : (advisePlain || advice);
     let html = '<div class="tsa-summary">' +
       '<button type="button" class="tsa-count tsa-c-buy' + (state.nextFilter === 'ready' ? ' tsa-filter-on' : '') +
         '" data-tsa-nextfilter="ready" title="Show only ready next blocks (click again to clear)">Ready ' + ready.length + '</button>' +
@@ -2233,20 +2249,33 @@
       adviseChip +
       (state.ignored.size ? '<span class="tsa-count tsa-c-muted" data-tsa="settings" title="Manage muted stocks">Muted ' + state.ignored.size + ' ⚙</span>' : '') +
       '</div>' +
-      (advice ? '<div class="tsa-advice">' + esc(advice) + '</div>' : '') +
+      (proseLine ? '<div class="tsa-advice">' + esc(proseLine) + '</div>' : '') +
       adviseDetail +
       '<div class="tsa-nb-head"><span>Stock</span><span>Next block</span><span class="tsa-num">ROI/yr</span><span>Signal</span><span></span></div>';
-    if (state.nextFilter === 'advise') {
-      const pairRows = advisePair
-        .map(acr => ready.concat(wait).find(r => acrOf(r.s) === acr))
-        .filter(Boolean);
-      if (pairRows.length) {
-        html += '<div class="tsa-group">Advise — ' +
-          (adviseOpt ? 'sell ' + esc(adviseOpt.acr) + ', buy ' + esc(acrOf(adviseTarget.s)) : 'advised stock') +
-          '</div>' + pairRows.map(rowHtml).join('');
-      } else {
-        html += '<div class="tsa-empty">No advised pair in the current payload. Click the Advise label again to clear.</div>';
-      }
+    if (adviseOpen) {
+      // Both advised rows, whatever state: the sell candidate may
+      // be at max blocks (no next block, so not in ready/wait) —
+      // look it up in all rows and render it without next-block
+      // fields instead of dropping it.
+      const sellRow = all.find(r => acrOf(r.s) === adviseOpt.acr);
+      const sellRowHtml = sellRow && sellRow.info.next
+        ? rowHtml(sellRow, 0, 'SELL')
+        : '<div class="tsa-nb-row" data-tsa-open="' + esc(adviseOpt.acr) + '">' +
+          '<span><b style="color:#fff">1. ' + esc(adviseOpt.acr) + '</b>' +
+          '<div class="tsa-nb-sub">max blocks — no next block</div></span>' +
+          '<span class="tsa-nb-sub">sell ' + adviseOpt.blocksSold +
+          (adviseOpt.blocksSold === 1 ? ' block (' : ' blocks (') +
+          fmtInt(adviseOpt.sellShares) + ' shares)' +
+          (sellRow ? ' · own ' + sellRow.info.owned + ' blk' : '') +
+          '<br>nets ' + fmtMoneyExact(adviseOpt.proceeds) + ' after 0.1% fee' +
+          ' · forgone ' + fmtMoneyExact(adviseOpt.forgone) + '/yr</span>' +
+          '<span class="tsa-num" style="color:#e8c97a;font-weight:700">' +
+          fmtRoi(adviseOpt.blockRoi) + '/yr<br><span style="color:#888;font-weight:400">blended, sold</span></span>' +
+          '<span class="tsa-badge tsa-b-SELL" style="flex:none;width:100%;min-width:0;box-sizing:border-box">SELL</span>' +
+          (sellRow ? muteBtnHtml(sellRow.s) : '') + '</div>';
+      html += '<div class="tsa-group">Advice — sell ' + esc(adviseOpt.acr) +
+        ', buy ' + esc(acrOf(adviseTarget.s)) + '</div>' +
+        sellRowHtml + rowHtml(adviseTarget, 1, 'BUY');
     } else {
       const showReady = state.nextFilter !== 'wait';
       const showWait = state.nextFilter !== 'ready';
@@ -2257,7 +2286,7 @@
         html += '<div class="tsa-empty">No next blocks in this group. Click the ' +
           (state.nextFilter === 'ready' ? 'Ready' : 'Wait for dip') + ' label again to clear.</div>';
     }
-    if (state.nextFilter !== 'advise' && passiveFirst.length) {
+    if (!adviseOpen && passiveFirst.length) {
       html += '<div class="tsa-group">Passive — first block only (unranked, no ROI invented)</div>' +
         passiveFirst.map(r => {
           const st = r.info.next.cost;
@@ -2271,7 +2300,7 @@
             muteBtnHtml(r.s) + '</div>';
         }).join('');
     }
-    if (state.nextFilter !== 'advise' && passiveOwned.length) {
+    if (!adviseOpen && passiveOwned.length) {
       html += '<div class="tsa-group">Passive owned — hold, do not touch</div>' +
         passiveOwned.map(r => {
           const st = passiveStatus(r.s, r.info);
