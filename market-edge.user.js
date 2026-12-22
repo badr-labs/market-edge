@@ -2162,10 +2162,11 @@
       if (!adviseTarget) adviseTarget = topReady || wait[0] || null;
       if (keptPick) advice += ' Top pick kept from last check (challenger within 5% — anti-flap).';
     }
-    const rowHtml = (r, i, badgeOverride) => {
+    const rowHtml = (r, i, badgeOverride, affOverride) => {
       if (typeof badgeOverride !== 'string') badgeOverride = null; // Array.map passes the array here
       const { s, info } = r;
-      const aff = funds == null || info.next.cost == null ? ''
+      const aff = typeof affOverride === 'string' ? affOverride
+        : funds == null || info.next.cost == null ? ''
         : affordable(r) ? ' · <span style="color:#81c784">affordable</span>'
         : ' · short ' + fmtMoney(info.next.cost - funds);
       return '<div class="tsa-nb-row' + (r.stretched ? ' tsa-wait' : '') + '" data-tsa-open="' + esc(s.acronym || '') + '">' +
@@ -2258,11 +2259,17 @@
       // look it up in all rows and render it without next-block
       // fields instead of dropping it.
       const sellRow = all.find(r => acrOf(r.s) === adviseOpt.acr);
-      const sellRowHtml = sellRow && sellRow.info.next
-        ? rowHtml(sellRow, 0, 'SELL')
-        : '<div class="tsa-nb-row" data-tsa-open="' + esc(adviseOpt.acr) + '">' +
+      // The sell row always describes the SALE (blocks/shares sold,
+      // net proceeds, forgone payout, blended ROI of what is sold) —
+      // never the stock's next block. Rendering the next block here
+      // put "#2 · affordable · 6.0%/yr" under a red SELL badge,
+      // which read as a buy signal on the row marked sell. The
+      // max-blocks shape is the shape in both cases; only the
+      // sub-label differs.
+      const sellRowHtml = '<div class="tsa-nb-row" data-tsa-open="' + esc(adviseOpt.acr) + '">' +
           '<span><b style="color:#fff">1. ' + esc(adviseOpt.acr) + '</b>' +
-          '<div class="tsa-nb-sub">max blocks — no next block</div></span>' +
+          '<div class="tsa-nb-sub">' + (sellRow && !sellRow.info.next
+            ? 'max blocks — no next block' : 'sell to fund the buy') + '</div></span>' +
           '<span class="tsa-nb-sub">sell ' + adviseOpt.blocksSold +
           (adviseOpt.blocksSold === 1 ? ' block (' : ' blocks (') +
           fmtInt(adviseOpt.sellShares) + ' shares)' +
@@ -2275,7 +2282,12 @@
           (sellRow ? muteBtnHtml(sellRow.s) : '') + '</div>';
       html += '<div class="tsa-group">Advice — sell ' + esc(adviseOpt.acr) +
         ', buy ' + esc(acrOf(adviseTarget.s)) + '</div>' +
-        sellRowHtml + rowHtml(adviseTarget, 1, 'BUY');
+        // Buy row affordability counts the sale: "short $16.3M"
+        // (sale ignored) two lines under "= $48.7M left" (sale
+        // counted) was a number clash. The funding line above owns
+        // the exact leftover; the row just names the frame.
+        sellRowHtml + rowHtml(adviseTarget, 1, 'BUY',
+          ' · <span style="color:#81c784">covered by the sale</span>');
     } else {
       const showReady = state.nextFilter !== 'wait';
       const showWait = state.nextFilter !== 'ready';
