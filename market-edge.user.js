@@ -2204,7 +2204,8 @@
         '<span><b style="color:#fff">' + (i + 1) + '. ' + esc(s.acronym || '?') + '</b>' +
         (r.stretched ? '<div class="tsa-nb-sub">stretched p365 ' + Math.round(r.p365) + ' — wait dip</div>' : '') + '</span>' +
         '<span class="tsa-nb-sub">#' + info.next.n + ' · ' + fmtInt(info.next.remaining) + ' sh' + (info.next.partial ? ' left' : '') +
-        (info.shares > 0 ? ' · own ' + info.owned + ' blk' : '') +
+        (info.shares > 0 ? (info.owned > 0 ? ' · own ' + info.owned + ' blk'
+          : ' · own ' + fmtInt(info.shares) + ' spare sh') : '') +
         (VALUED[acrOf(s)] ? '<br>' + esc(VALUED[acrOf(s)].unit) + ' / ' + (info.next.freqDays || 7) + 'd · ' + esc(anchorText(s)) : '') +
         (isEstimate(s) ? ' · <span style="color:#e8c97a" title="' + esc(s.benefit_note || 'Estimated benefit — real value depends on your level/stats.') + '">⚠ ' + (hasOwnValuation(s) ? 'your value' : 'estimate') + '</span>' : '') +
         (info.progress && info.progress.doneShares>0 ? '<br>'+info.progress.pct.toFixed(0)+'% to block · '+fmtInt(info.next.remaining)+' left' : '') +
@@ -2261,12 +2262,13 @@
         '<div class="tsa-advise-row"><span>Liquid is on hand ' + fmtMoneyExact(state.cash || 0) +
         ' + vault ' + fmtMoneyExact(state.vault || 0) +
         ' + faction (manual) ' + fmtMoneyExact(state.factionManual || 0) +
-        '; bank never spendable. Only sell-to-fund option clearing the fence: ' +
+        '; bank never spendable. ' +
         (o.blocksSold
-          ? 'the blocks sold earn ' + fmtRoi(o.blockRoi) + '/yr blended vs ' +
+          ? 'Only sell-to-fund option clearing the fence: the blocks sold earn ' +
+            fmtRoi(o.blockRoi) + '/yr blended vs ' +
             fmtRoi(t.info.next.roi) + '/yr, and the annual gain covers the forgone ' +
             'annual payout and fee. '
-          : 'spare shares above your last complete block earn no perk, ' +
+          : 'Spare shares above your last complete block earn no perk, ' +
             'so selling them loses no payout. ') +
         'Passive blocks are never sold.' +
         (keptPick ? ' Top pick kept from last check (challenger within 5% — anti-flap).' : '') +
@@ -2308,7 +2310,9 @@
           '<div class="tsa-nb-sub">' + (sellRow && !sellRow.info.next
             ? 'max blocks' : 'funds the buy') + '</div></span>' +
           '<span class="tsa-nb-sub">sell ' + esc(sellLabel(adviseOpt)) +
-          (sellRow ? ' · own ' + sellRow.info.owned + ' blk' : '') +
+          (sellRow ? (sellRow.info.owned > 0
+            ? ' · own ' + sellRow.info.owned + ' blk'
+            : ' · own ' + fmtInt(sellRow.info.shares) + ' spare sh') : '') +
           '<br>nets ' + fmtMoneyExact(adviseOpt.proceeds) + ' after 0.1% fee' +
           (adviseOpt.blocksSold
             ? ' · forgone ' + fmtMoneyExact(adviseOpt.forgone) + '/yr'
@@ -2316,7 +2320,7 @@
           '<span class="tsa-num" style="color:#e8c97a;font-weight:700">' +
           (adviseOpt.blocksSold
             ? fmtRoi(adviseOpt.blockRoi) + '/yr<br><span style="color:#888;font-weight:400">blended<br>sold</span>'
-            : 'spare<br><span style="color:#888;font-weight:400">no payout<br>lost</span>') + '</span>' +
+            : '—<br><span style="color:#888;font-weight:400">spare<br>shares</span>') + '</span>' +
           '<span class="tsa-badge tsa-b-SELL" style="flex:none;width:100%;min-width:0;box-sizing:border-box">SELL</span>' +
           (sellRow ? muteBtnHtml(sellRow.s) : '') + '</div>';
       html += '<div class="tsa-group">Advice — sell ' + esc(adviseOpt.acr) +
