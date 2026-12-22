@@ -197,6 +197,19 @@
     return '$' + Math.round(n);
   };
   const fmtRoi = v => { const n = num(v); return n == null ? '—' : n.toFixed(1) + '%'; };
+  // Money typed by the player: plain digits with/without commas, or
+  // k/m/b shorthand in either case (60M -> 60000000, 1.5b -> 1.5e9).
+  // Empty means 0 (clear). Anything unparseable returns null so the
+  // caller can reject it instead of silently reading it as zero.
+  const parseMoneyInput = raw => {
+    const s = String(raw == null ? '' : raw).trim().replace(/^\$\s*/, '');
+    if (s === '') return 0;
+    const m = s.match(/^(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?\s*([kKmMbB])?$/);
+    if (!m) return null;
+    const mult = !m[3] ? 1 : { k: 1e3, m: 1e6, b: 1e9 }[m[3].toLowerCase()];
+    const v = Number(m[1].replace(/,/g, '') + (m[2] ? '.' + m[2] : '')) * mult;
+    return isFinite(v) && v >= 0 ? Math.round(v) : null;
+  };
   const fmtTime = iso => {
     const d = iso ? new Date(iso) : null;
     return (d && isFinite(d)) ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—';
@@ -1134,6 +1147,12 @@
     #tsa-panel.tsa-light .tsa-tabs button + button{border-left-color:#d8d8d2}
     #tsa-panel .tsa-advice{padding:6px 9px;font-size:10px;line-height:1.45;color:#cfe8d2;background:rgba(76,175,80,.08);border-bottom:1px solid #2a2a2a}
     #tsa-panel.tsa-light .tsa-advice{color:#1b4d22;background:rgba(76,175,80,.12);border-bottom-color:#ddd}
+    #tsa-panel .tsa-advise{margin:6px 8px;padding:7px 9px;border:1px solid #2e5b31;border-radius:10px;background:rgba(76,175,80,.10);font-size:10.5px;line-height:1.5;color:#d7ecd9}
+    #tsa-panel.tsa-light .tsa-advise{color:#1b4d22;background:rgba(76,175,80,.14);border-color:#9ccc9f}
+    #tsa-panel .tsa-advise-title{font-size:9px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:#81c784;margin-bottom:2px}
+    #tsa-panel.tsa-light .tsa-advise-title{color:#2e7d32}
+    #tsa-panel .tsa-advise-row{display:flex;gap:6px;flex-wrap:wrap}
+    #tsa-panel .tsa-advise-row b{flex:none}
     #tsa-panel .tsa-controls{display:flex;gap:6px;padding:6px 8px;border-bottom:1px solid #262626;flex-shrink:0}
     #tsa-panel .tsa-controls input{flex:1;min-width:0;padding:5px 7px;background:#0f0f0f;border:1px solid #333;border-radius:4px;color:#eee;font-size:11px}
     #tsa-panel .tsa-controls select{flex:0 0 104px;padding:5px 4px;background:#0f0f0f;border:1px solid #333;border-radius:4px;color:#ccc;font-size:11px}
@@ -1488,8 +1507,12 @@
       render();
     } else if (act === 'save-faction') {
       const input = panel.querySelector('[data-tsa-faction-manual]');
-      const v = input ? num(String(input.value).replace(/[^0-9.]/g, '')) : null;
-      state.factionManual = v > 0 ? Math.round(v) : 0;
+      const v = input ? parseMoneyInput(input.value) : null;
+      if (v == null) {
+        state.banner = { kind: 'warn', text: 'Faction balance not saved — enter plain digits (60,000,000) or shorthand like 60M, 500k, 1.5b. Your previous balance is unchanged.' };
+        render(); return;
+      }
+      state.factionManual = v;
       await gmSet(K.factionManual, String(state.factionManual));
       state.banner = { kind: 'info', text: 'Faction balance saved on this device — Next affordability now counts on hand + vault + ' + fmtMoney(state.factionManual) + ' faction. Bank money still never counts.' };
       render();
@@ -1631,10 +1654,11 @@
       'as liquid only if you type it here; default $0 because not every ' +
       'faction grants API faction access, so it is never read ' +
       'automatically. Liquid = on hand + vault + this. Bank money is ' +
-      'never spendable. Stored only in this browser.<br>$' +
-      '<input type="text" inputmode="numeric" data-tsa-faction-manual value="' +
-      esc(state.factionManual > 0 ? state.factionManual : '') +
-      '" placeholder="0" style="width:190px"> ' +
+      'never spendable. Stored only in this browser. ' +
+      'Shorthand works: 60M, 500k, 1.5b.<br>$' +
+      '<input type="text" inputmode="text" data-tsa-faction-manual value="' +
+      esc(state.factionManual > 0 ? fmtInt(state.factionManual) : '') +
+      '" placeholder="0 or 60M" style="width:190px"> ' +
       '<button type="button" data-tsa="save-faction">Save faction balance</button></p>';
   }
   function helpHtml() {
@@ -1973,7 +1997,7 @@
       const targetAnnual = target.info.next.roi / 100 * target.info.next.cost;
       const annualGain = targetAnnual - forgoneAnnual;
       if (!(annualGain > fee)) continue;
-      const opt = { acr: acrOf(cs), sellShares, proceeds, blockRoi, fee, forgone: forgoneAnnual, annualGain };
+      const opt = { acr: acrOf(cs), sellShares, blockShares, ownedBlocks: info.owned, proceeds, blockRoi, fee, forgone: forgoneAnnual, annualGain };
       if (!best || opt.annualGain > best.annualGain) best = opt;
     }
     return best;
@@ -2016,11 +2040,28 @@
     }
     const affordable = r => funds != null && r.info.next.cost != null && r.info.next.cost <= funds;
     // Advice line: buy-next / keep-saving / sell-to-fund fence.
+    // The 15%/yr line labels, it does not silence: Next always names
+    // the best ready block, with its ROI visible, even under the line
+    // — the player judges whether it is worth it.
     let advice = '';
-    const topReady = ready.find(r => r.info.next.roi != null && r.info.next.roi >= 15) || ready[0];
+    let adviseOpt = null;      // sell-to-fund option clearing the fence
+    let adviseTarget = null;   // block the Advise pill buys
+    let advisePlain = '';      // pill line when no sell clears the fence
+    const topReady = ready[0] || null;
+    const namedBlock = r => acrOf(r.s) + ' block #' + r.info.next.n +
+      (r.info.next.cost != null ? ' at ' + fmtMoney(r.info.next.cost) : '') +
+      ' (' + fmtRoi(r.info.next.roi) + '/yr' +
+      (r.info.next.roi != null && r.info.next.roi < 15 ? ', under the 15%/yr line' : '') +
+      (hasOwnValuation(r.s) ? ', your valuation' : '') + ')';
     if (funds == null) {
-      advice = 'Affordability unknown — add your Torn API key so Next can read ' +
+      advice = (topReady ? 'Best next block: ' + namedBlock(topReady) + '. '
+        : wait.length ? 'No ready next block — best is stretched: ' + namedBlock(wait[0]) + ', wait for a dip. '
+        : 'No ready next block in the current payload. ') +
+        'Affordability unknown — add your Torn API key so Next can read ' +
         'on hand + vault locally (balances never leave this browser; faction balance is manual in Settings).';
+      advisePlain = topReady ? 'Best next block: ' + namedBlock(topReady) + ' — affordability unknown until your API key reads on hand + vault locally.'
+        : wait.length ? 'No ready next block — best is stretched: ' + namedBlock(wait[0]) + ', wait for a dip.'
+        : 'No ready next block in the current payload.';
     } else {
       const fundsText = 'Liquid ' + fmtMoney(funds) + ' (on hand ' + fmtMoney(state.cash || 0) +
         ' + vault ' + fmtMoney(state.vault || 0) +
@@ -2032,13 +2073,33 @@
           ' for ' + fmtMoney(buyable.info.next.cost) + ' at ' + fmtRoi(buyable.info.next.roi) +
           '/yr' + (hasOwnValuation(buyable.s) ? ' (your valuation)' : '') +
           ', leaving ' + fmtMoney(funds - buyable.info.next.cost) + '.';
-      } else if (topReady && topReady.info.next.cost != null) {
+        advisePlain = 'Buy next: ' + namedBlock(buyable) +
+          ', leaving ' + fmtMoney(funds - buyable.info.next.cost) + '.';
+      } else if (topReady && topReady.info.next.cost != null &&
+          topReady.info.next.roi != null && topReady.info.next.roi < 15) {
+        // Under the line: name it with the number, no buy/sell push.
+        advice = fundsText + 'Best next block: ' +
+          namedBlock(topReady) + ' — ' +
+          (affordable(topReady)
+            ? 'affordable now, leaving ' + fmtMoney(funds - topReady.info.next.cost) +
+              '; under the line, so your call whether it is worth it.'
+            : 'short ' + fmtMoney(topReady.info.next.cost - funds) +
+              '; under the line, so your call whether to save for it.');
+        advisePlain = 'Best next block: ' + namedBlock(topReady) + ' — ' +
+          (affordable(topReady)
+            ? 'affordable now, leaving ' + fmtMoney(funds - topReady.info.next.cost) + '; under the line, so your call whether it is worth it.'
+            : 'keep saving, short ' + fmtMoney(topReady.info.next.cost - funds) + '; under the line, so your call whether to save for it.');
+      } else if (topReady && topReady.info.next.cost != null &&
+          topReady.info.next.roi != null && topReady.info.next.roi >= 15) {
         advice = fundsText + 'Keep saving — target ' + acrOf(topReady.s) + ' block #' +
           topReady.info.next.n + ' at ' + fmtMoney(topReady.info.next.cost) +
           ' (' + fmtRoi(topReady.info.next.roi) + '/yr); short ' +
           fmtMoney(topReady.info.next.cost - funds) + '.';
+        advisePlain = 'Keep saving — target ' + namedBlock(topReady) +
+          '; short ' + fmtMoney(topReady.info.next.cost - funds) + '.';
         const opt = sellToFundOption(topReady, all, funds);
         if (opt) {
+          adviseOpt = opt; adviseTarget = topReady;
           advice += ' Only sell-to-fund option clearing the fence: sell ' +
             fmtShares(opt.sellShares) + ' ' + opt.acr + ' shares (nets ' +
             fmtMoney(opt.proceeds) + ' after 0.1% fee; that block\'s payout stops ' +
@@ -2047,8 +2108,19 @@
             'forgone annual payout (' + fmtMoney(opt.forgone) + '/yr) and fee. ' +
             'Complete higher-ROI and passive blocks stay locked.';
         }
+      } else if (topReady) {
+        advice = fundsText + 'Best next block: ' + namedBlock(topReady) +
+          ' — cost/ROI incomplete in the current payload.';
+        advisePlain = 'Best next block: ' + namedBlock(topReady) +
+          ' — cost/ROI incomplete in the current payload.';
+      } else if (wait.length) {
+        advice = fundsText + 'No ready next block — best is stretched: ' +
+          namedBlock(wait[0]) + ', wait for a dip.';
+        advisePlain = 'No ready next block — best is stretched: ' +
+          namedBlock(wait[0]) + ', wait for a dip.';
       } else {
-        advice = fundsText + 'No ready next block clears 15%/yr right now.';
+        advice = fundsText + 'No ready next block in the current payload.';
+        advisePlain = 'No ready next block in the current payload.';
       }
       if (keptPick) advice += ' Top pick kept from last check (challenger within 5% — anti-flap).';
     }
@@ -2070,6 +2142,30 @@
         '<span class="tsa-badge tsa-b-' + r.sig.replace(/[^A-Z]/g, '') + '" style="flex:none;width:100%;min-width:0;box-sizing:border-box">' + esc(r.sig) + '</span>' +
         muteBtnHtml(s) + '</div>';
     };
+    // Advise pill: structured sell/buy pair when a sell-to-fund
+    // option clears the fence; otherwise the plain buy or
+    // keep-saving line. Same numbers as the advice line above.
+    let adviseHtml = '';
+    if (adviseOpt && adviseTarget) {
+      const o = adviseOpt, t = adviseTarget;
+      const sellBlocks = o.sellShares >= o.blockShares
+        ? '1 block (' + fmtInt(o.sellShares) + ' shares)'
+        : fmtInt(o.sellShares) + ' of ' + fmtInt(o.blockShares) +
+          ' shares (top block #' + o.ownedBlocks + ')';
+      adviseHtml = '<div class="tsa-advise"><div class="tsa-advise-title">Advise</div>' +
+        '<div class="tsa-advise-row"><b>Sell</b><span>' + esc(o.acr) + ' — ' +
+        esc(sellBlocks) + ' · nets ' + fmtMoney(o.proceeds) +
+        ' after 0.1% fee · forgone payout ' + fmtMoney(o.forgone) +
+        '/yr (' + fmtRoi(o.blockRoi) + '/yr)</span></div>' +
+        '<div class="tsa-advise-row"><b>Buy</b><span>' + esc(acrOf(t.s)) +
+        ' block #' + t.info.next.n + ' · ' + fmtMoney(t.info.next.cost) +
+        ' · ' + fmtRoi(t.info.next.roi) + '/yr' +
+        (hasOwnValuation(t.s) ? ' at your valuation' : '') +
+        '</span></div></div>';
+    } else if (advisePlain) {
+      adviseHtml = '<div class="tsa-advise"><div class="tsa-advise-title">Advise</div>' +
+        '<div class="tsa-advise-row"><span>' + esc(advisePlain) + '</span></div></div>';
+    }
     let html = '<div class="tsa-summary">' +
       '<button type="button" class="tsa-count tsa-c-buy' + (state.nextFilter === 'ready' ? ' tsa-filter-on' : '') +
         '" data-tsa-nextfilter="ready" title="Show only ready next blocks (click again to clear)">Ready ' + ready.length + '</button>' +
@@ -2078,7 +2174,7 @@
       (state.ignored.size ? '<span class="tsa-count tsa-c-muted" data-tsa="settings" title="Manage muted stocks">Muted ' + state.ignored.size + ' ⚙</span>' : '') +
       '</div>' +
       (advice ? '<div class="tsa-advice">' + esc(advice) + '</div>' : '') +
-      '' +
+      adviseHtml +
       '<div class="tsa-nb-head"><span>Stock</span><span>Next block</span><span class="tsa-num">ROI/yr</span><span>Signal</span><span></span></div>';
     const showReady = state.nextFilter !== 'wait';
     const showWait = state.nextFilter !== 'ready';
