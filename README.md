@@ -2,11 +2,13 @@
 
 Server-fed Torn stock signals by **Bad-R [2733604]**.
 
+- v1.4.5: Change API key button + Settings key field actually work (Clear also clears session); Limited Access is enough, Full works but is more than this needs; offline banner names its reason
+- v1.4.0: Advice pill, MCS/EVL/CBD your-valuation settings, passive separation, tab help
 - v1.3.0: locked bank rate shown as information only (badges stay plain BUY NEXT while locked); at maturity the Next tab compares the best ready next block against the best bank APR available then
 - v1.2.2: Next-tab Ready / Wait for dip labels are clickable filters too (own persisted choice, click again to clear); ALL pill is just "ALL" + count so the pill row stays on one line; sort reads "Sort: Signal"
 - v1.2.1: the BUY / HOLD / SELL/AVOID summary labels are clickable filters with counts (BUY covers BUY NEXT too); click again or ALL to clear, choice persists after refresh
 - Benefit-block ROI, buy@/sell@, percentiles, long/swing/day signals, next-block planner
-- Holdings, lots and P/L stay in your browser; API key sent only to api.torn.com
+- Holdings, lots and P/L stay in your browser. Your Torn API key is kept in this browser, in Tampermonkey storage. It is sent to api.torn.com to fetch your own data, and once at each session renewal it is sent through the Market Edge server's Cloudflare Worker to the server, only to confirm that the key belongs to your Torn ID. The server uses it for that check and does not store or log it.
 - P/L is net of Torn's 0.1% sell fee, with break-even sell price per lot; SELL only shows when selling is net profitable
 - Read-only advice — never trades
 - Torn bank is one investment at a time: while yours is locked until maturity no new money can go in, so badges read plain **BUY NEXT** with a "bank locked until …" note. When unlocked, next blocks below the best offered bank term APR read **BUY NEXT · BANK FIRST** (best term across all durations, personal merit factor self-calibrated on your device, labelled base APR until calibrated; balance never sent to the server or stored; manual override in Settings). Desktop + Torn PDA run concurrently (up to 3 devices)
@@ -19,7 +21,7 @@ Server-fed Torn stock signals by **Bad-R [2733604]**.
 1. Install [Tampermonkey](https://www.tampermonkey.net/)
 2. **[⬇ Click here to install Market Edge](https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js)** — Tampermonkey opens an install page
 3. Click **Install**
-4. Open Torn → City → Stock Exchange, enter a **Limited Access** API key (Torn → Settings → API Keys). Key goes only to api.torn.com
+4. Open Torn → City → Stock Exchange, enter a **Limited Access** API key (Torn → Settings → API Keys; Limited is enough, Full works but is more than this needs, Minimal is too low)
 
 ### Mobile — Torn PDA
 1. Copy: `https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js`
@@ -31,7 +33,7 @@ Landing page: `index.html` in this repo (enable GitHub Pages: Settings → Pages
 Updates are automatic via @updateURL. Trial starts on first use.
 
 ## Disclosure
-Connects to market-edge.tailf7c1a7.ts.net over HTTPS for signals. Sends only your Torn ID, script version and a random device token generated in your browser for trial/subscription tracking. No messages or codes, ever: sending Xanax is the only action, credited automatically by your Torn ID. Your API key is never sent to the server. Holdings/cash/trades and your bank balance never leave your browser (bank lock state is computed locally; balance is never stored).
+Connects to api.badr-labs.com over HTTPS for signals. Sends your Torn ID, script version, and a random device token. Your Torn API key is kept in this browser, in Tampermonkey storage. It is sent to api.torn.com to fetch your own data, and once at each session renewal it is sent through the Market Edge server's Cloudflare Worker to the server, only to confirm that the key belongs to your Torn ID. The server uses it for that check and does not store or log it. No messages or codes, ever: sending Xanax is the only action, credited automatically by your Torn ID. Holdings/cash/trades and your bank balance never leave your browser (bank lock state is computed locally; balance is never stored).
 
 © Bad-R [2733604]. All rights reserved. Proprietary — no redistribution without permission.
 
