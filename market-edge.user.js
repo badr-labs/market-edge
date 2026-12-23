@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.4.1
+// @version      1.4.2
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -96,7 +96,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.4.1';
+  const VERSION = '1.4.2';
   const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
   const SERVER = 'https://api.badr-labs.com';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
@@ -479,11 +479,11 @@
           state.supersededStreak++;
           if (state.supersededStreak >= 2) {
             state.banner = { kind: 'warn', text: 'Another session appears active — this session keeps being superseded. Desktop + PDA can run together; close duplicate tabs on this device so its sessions stop replacing each other.' };
-          } else if (state.banner && state.banner.kind !== 'warn') state.banner = null;
+          } else state.banner = null;
         } else {
           state.supersededStreak = 0;
           state.banner = force ? { kind: 'info', text: 'Refreshed — server signals unchanged (generated ' + fmtTime(state.payload && state.payload.generated_at) + ', updates every 15 min).' }
-            : (state.banner && state.banner.kind !== 'warn' ? null : state.banner);
+            : null; // 304 is success: clear stale offline/backoff banner
         }
       } else if (res.status === 403 && /device_not_bound/.test(serverErrorCode(res))) {
         // Device was evicted (newer devices bound): silently re-session
