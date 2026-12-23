@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.4.2
+// @version      1.4.3
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -96,7 +96,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.4.2';
+  const VERSION = '1.4.3';
   const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
   const SERVER = 'https://api.badr-labs.com';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
@@ -469,9 +469,9 @@
           state.supersededStreak = 0;
           state.banner = force ? { kind: 'info', text: 'Refreshed — signals from ' + fmtTime(res.json.generated_at) + ' (server updates every 15 min).' } : null;
         }
-        await gmSet(K.payload, JSON.stringify(res.json));
+        try { await gmSet(K.payload, JSON.stringify(res.json)); } catch (e) {}
         const newEtag = headerValue(res.headers, 'ETag');
-        if (newEtag) await gmSet(K.etag, newEtag);
+        if (newEtag) { try { await gmSet(K.etag, newEtag); } catch (e) {} }
       } else if (res.status === 304) {
         state.greyed = false;
         noteSuccess();
@@ -526,7 +526,7 @@
         throw new Error(serverErrorCode(res));
       }
       render();
-      await refreshHoldings(!!force);
+      try { await refreshHoldings(!!force); } catch (e) { /* holdings failure never marks advisor offline */ }
     } catch (e) {
       if (isSupersededError(e)) {
         await clearSession();
@@ -571,7 +571,7 @@
         state.banner = {
           kind: 'warn',
           text: (state.payload
-            ? 'Offline — advisor server unreachable, showing cached data from ' + fmtTime(state.payload.generated_at) + '.'
+            ? 'Offline — advisor server unreachable (' + (e && e.message ? e.message : 'network error') + '), showing cached data from ' + fmtTime(state.payload.generated_at) + '.'
             : 'Advisor server unreachable (' + (e && e.message ? e.message : 'network error') + '). Check your connection, then refresh.') +
             ' Retrying after ' + fmtTime(new Date(state.backoffUntil).toISOString()) + ' (backoff).',
         };
