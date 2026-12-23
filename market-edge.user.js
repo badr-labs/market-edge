@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.4.3
+// @version      1.4.4
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -96,7 +96,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.4.3';
+  const VERSION = '1.4.4';
   const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
   const SERVER = 'https://api.badr-labs.com';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
@@ -878,7 +878,7 @@
         if (res.json) holdings = parseHoldings(res.json);
       }
       if (res.json && res.json.error) {
-        state.banner = { kind: 'warn', action: 'api', text: 'Holdings unavailable: Torn API error ' + (res.json.error.code || '') + ' — check the API key (Limited Access). Signals still shown.' };
+        state.banner = { kind: 'warn', action: 'api', text: Number(res.json.error.code) === 16 ? 'Holdings unavailable: Torn API error 16 (access level too low) — a Minimal Access key cannot read holdings. Use a Limited Access key (Settings → API Keys → Create New Key → Limited Access); Full Access is not needed. Signals still shown.' : 'Holdings unavailable: Torn API error ' + (res.json.error.code || '') + ' — check the API key (Limited Access; Minimal is too low, Full is not needed). Signals still shown.' };
       } else {
         state.holdings = holdings;
         state.holdingsCheckedAt = Date.now();
@@ -1495,7 +1495,8 @@
     } else if (act === 'refresh') {
       refresh(true);
     } else if (act === 'save-api') {
-      const v = panel.querySelector('[data-tsa-api-input]').value.trim();
+      const inp = panel.querySelector('[data-tsa-api-input]') || panel.querySelector('[data-tsa-settings-api-input]');
+      const v = inp ? inp.value.trim() : '';
       if (!v) return;
       await gmSet(K.apiKey, v);
       await gmSet(K.apiSkipped, '');
@@ -1503,6 +1504,9 @@
       state.setup = null; state.banner = null; state.locked = false;
       render();
       state.lastAttemptAt = 0; resetRetryState(); refresh(true);
+    } else if (act === 'setup-api') {
+      state.setup = 'api'; render();
+      const inp = panel.querySelector('[data-tsa-api-input]'); if (inp) inp.focus();
     } else if (act === 'skip-api') {
       await gmSet(K.apiSkipped, '1');
       state.setup = null;
@@ -1654,6 +1658,18 @@
       '<p style="color:#888">By Bad-R [2733604] · © Bad-R. All rights reserved.</p>';
   }
 
+  function apiKeySettingsHtml() {
+    return '<p><b>Torn API key</b></p>' +
+      '<p>Use a <b>Limited Access</b> key. <b>Minimal Access is too low</b> ' +
+      '(Torn error 16: holdings/money cannot be read). <b>Full Access is ' +
+      'not needed</b> — never use it here. Create one in Torn: Settings ' +
+      '→ API Keys → Create New Key → Limited Access. Stored only in ' +
+      'Tampermonkey GM storage on this browser; sent to the Market Edge ' +
+      'server only at session renewal to verify your Torn ID, then discarded.</p>' +
+      '<input type="password" data-tsa-settings-api-input placeholder="New Torn API key (Limited Access)" autocomplete="off">' +
+      '<button type="button" data-tsa="save-api">Save / change key</button>' +
+      '<button type="button" class="tsa-ghost" data-tsa="clear-api">Clear saved key</button>';
+  }
   function valuationSettingsHtml() {
     const stocks = (state.payload && state.payload.stocks) || [];
     const rows = Object.keys(VALUED).map(acr => {
@@ -1739,7 +1755,7 @@
         '<p><b>Enter your Torn API key.</b> Your Torn ID is grabbed automatically ' +
         'from it to start your 7-day free trial and track your subscription; ' +
         'it also lets the panel show what you own and rank next benefit blocks.</p>' +
-        '<p><b>Limited Access is enough.</b> Never use a Full Access key — this ' +
+        '<p><b>Limited Access is required.</b> Minimal Access is too low (error 16). Never use a Full Access key — this ' +
         'script does not need it. Create one in Torn: Settings → API Keys → ' +
         'Create New Key → Limited Access.</p>' +
         '<p>The key is stored only in Tampermonkey GM storage on this ' +
@@ -1761,7 +1777,7 @@
       const muted = Array.from(state.ignored).sort();
       const estimateOpen = stocks.filter(s => isEstimate(s) && !isMuted(s));
       return '<div class="tsa-setup">' + subscriptionSettingsHtml() +
-        '<p><b>Settings</b></p>' + valuationSettingsHtml() +
+        '<p><b>Settings</b></p>' + apiKeySettingsHtml() + valuationSettingsHtml() +
         '<p><b>Bank lock detection</b> — checked automatically on this ' +
         'device from your Torn API key; your balance is never sent to ' +
         'the Market Edge server or stored. Currently: <b>' +
