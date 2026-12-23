@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.4.0
+// @version      1.4.1
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -18,11 +18,11 @@
 // @grant        GM.setValue
 // @grant        GM.registerMenuCommand
 // @connect      api.torn.com
-// @connect      market-edge.tailf7c1a7.ts.net
+// @connect      api.badr-labs.com
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.4.0 — by Bad-R [2733604].
+ * Market Edge 1.4.1 — by Bad-R [2733604].
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
@@ -31,21 +31,29 @@
  * locked panel with payment instructions only.
  *
  * Disclosure: This script connects to a private advisor server at
- * market-edge.tailf7c1a7.ts.net over HTTPS to fetch stock signals. It sends
- * only your Torn ID, script version and a random device token
- * generated in your browser (ID auto-grabbed via your
- * API key from api.torn.com, for trial/subscription tracking). This is the single
- * Market Edge script for everyone, including its author. Your Torn
- * API key is sent only to
- * api.torn.com. Your holdings, cash and trades never leave your
+ * api.badr-labs.com over HTTPS to fetch stock signals. It
+ * sends your Torn ID, script version and a random device token
+ * generated in your browser (ID auto-grabbed via your API key from
+ * api.torn.com, for trial/subscription tracking). This is the single
+ * Market Edge script for everyone, including its author.
+ * Identity verification: so nobody can claim your Torn ID (or your
+ * subscription), the server confirms the ID is really yours at
+ * every session renewal -- about every 15 minutes while the panel
+ * is open. This script sends your Torn API key to the Market Edge
+ * server in the encrypted request body (never in a URL); the server
+ * asks api.torn.com whose key it is, checks it matches your Torn
+ * ID, and discards the key immediately: it is never stored and
+ * never logged (a successful check is remembered in server memory
+ * for about 90 seconds, keyed by a one-way hash, then forgotten). Renewing your Torn API key needs no action here:
+ * whatever key is saved in the script at the next renewal is the
+ * one verified. Your holdings, cash and trades never leave your
  * browser; holdings, cash on hand and your city-bank investment are
  * read locally via the Torn API (whether the bank is locked, its
- * maturity, your personal bank APR factor, and on hand + vault + a faction
- * balance you type in yourself for Next-tab affordability are
- * computed/used on this device only; balances are never sent to
+ * maturity, your personal bank APR factor, and on hand + vault + a
+ * faction balance you type in yourself for Next-tab affordability
+ * are computed/used on this device only; balances are never sent to
  * the server or stored, and bank money is never counted as
- * spendable — the bank only ever locks) and matched
- * against the
+ * spendable -- the bank only ever locks) and matched against the
  * signals on this device only.
  * Local cache: the last server payload, your session token, your
  * skipped/muted stock list, your own MCS/EVL/CBD payout valuations,
@@ -88,9 +96,9 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.4.0';
+  const VERSION = '1.4.1';
   const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
-  const SERVER = 'https://market-edge.tailf7c1a7.ts.net';
+  const SERVER = 'https://api.badr-labs.com';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
   const LIVE_PRICE_TTL_MS = 60_000; // live Torn prices cached 60s
   const BANK_TTL_MS = 60 * 60_000; // bank lock state cached 1h (locked investments cannot change before maturity)
@@ -297,6 +305,7 @@
   // ---------- session / advisor ----------
   async function grabTornId() {
     const cached = Number(await gmGet(K.uid, 0)) || null;
+    if (cached) return { id: cached }; // ID known: server verifies the key itself, skip profile call
     const apiKey = String(await gmGet(K.apiKey, '') || '').trim();
     if (!apiKey) return cached;
     try {
@@ -329,10 +338,23 @@
     }
     const who = await grabTornId();
     if (!who) { const e = new Error('api_key_needed'); e.status = 400; throw e; }
-    const res = await xhr('POST', SERVER + '/v1/session', {
+    // Every session renewal (~15 min) proves the Torn ID is ours:
+    // the saved key goes in the POST body (never a URL), the server
+    // checks it against api.torn.com and discards it -- never stored
+    // or logged there. Copied device/session tokens alone are
+    // therefore useless within ~15 minutes.
+    const apiKey = String(await gmGet(K.apiKey, '') || '').trim();
+    if (!apiKey) { const e = new Error('api_key_needed'); e.status = 400; throw e; }
+    const sessionBody = { torn_user_id: who.id, client_version: VERSION, device_token: await deviceToken(), api_key: apiKey };
+    let res = await xhr('POST', SERVER + '/v1/session', {
       headers: { 'Content-Type': 'application/json' },
-      data: JSON.stringify({ torn_user_id: who.id, client_version: VERSION, device_token: await deviceToken() }),
+      data: JSON.stringify(sessionBody),
     });
+    if (res.status === 401 || res.status === 403) {
+      await clearSession(); // bad key/mismatch: re-verify cleanly next attempt
+    }
+    // 503 (Torn throttle/outage): keep the cached session -- it may
+    // still have minutes left, and the server may grace-renew it.
     if (res.json && res.json.subscription) {
       state.subscription = res.json.subscription;
       await gmSet(K.subscription, JSON.stringify(state.subscription));
@@ -356,6 +378,11 @@
 
   function authBanner(status, code) {
     if (isSupersededCode(code)) return 'Another session is active — this session was superseded. Close duplicate Market Edge tabs on this device, then refresh.';
+    if (code === 'invalid_api_key') return 'Torn rejected your API key, so your Torn ID could not be verified. Check the key in Settings (Limited Access is enough), then refresh.';
+    if (code === 'identity_mismatch') return 'That API key belongs to a different Torn account than the ID this script is using. Save the key for this account in Settings, then refresh.';
+    if (code === 'verification_unavailable') return 'Could not verify your Torn ID right now — the Torn API did not answer or is throttling. Nothing is wrong with your key or subscription; try again in a few minutes.';
+    if (code === 'verification_rate_limited') return 'Too many failed verification attempts from this connection. If your key is correct it will still be accepted — check it in Settings, wait a bit, then refresh.';
+    if (code === 'rate_limited') return 'Too many requests right now — wait a bit, then refresh. Nothing is wrong with your key.';
     if (/expired/i.test(code)) return 'Subscription expired (' + code + '). Extend it, then refresh.';
     if (status === 401) return 'Session not recognised (' + code + '). Check your Torn API key and try again.';
     return 'Access denied (' + code + ').';
@@ -458,7 +485,7 @@
           state.banner = force ? { kind: 'info', text: 'Refreshed — server signals unchanged (generated ' + fmtTime(state.payload && state.payload.generated_at) + ', updates every 15 min).' }
             : (state.banner && state.banner.kind !== 'warn' ? null : state.banner);
         }
-      } else if (res.status === 403 && /device_not_bound|verification_required/.test(serverErrorCode(res))) {
+      } else if (res.status === 403 && /device_not_bound/.test(serverErrorCode(res))) {
         // Device was evicted (newer devices bound): silently re-session
         // (auto-binds this device) and retry once. No user action.
         await clearSession();
@@ -518,6 +545,15 @@
         state.banner = null; // locked panel shows payment instructions only
       } else if (e && /api_key_needed/.test(e.message || '')) {
         state.setup = 'api'; state.banner = null;
+      } else if (e && /verification_unavailable/.test(e.message || '')) {
+        await clearSession();
+        state.greyed = !!state.payload;
+        noteFailure('failure');
+        state.banner = {
+          kind: 'warn', action: 'refresh',
+          text: authBanner(503, 'verification_unavailable') +
+            (state.payload ? ' Showing last data from ' + fmtTime(state.payload.generated_at) + '.' : ''),
+        };
       } else if (e && (e.status === 401 || e.status === 403)) {
         await clearSession();
         state.greyed = !!state.payload;
@@ -1689,7 +1725,11 @@
       'have no single price. Set what one payout is worth to you in ' +
       'Settings (⚙); until then a market default is used and labelled.</p>' +
       '<p>Read-only advice — it never trades. Holdings, cash and bank ' +
-      'are read locally via your API key and never leave this browser.</p>' +
+      'are read locally via your API key and never leave this browser. ' +
+      'At each session renewal (about every 15 minutes while the ' +
+      'panel is open) your key is sent to the Market Edge server ' +
+      'only to verify your Torn ID, then discarded — never stored ' +
+      'or logged.</p>' +
       '<button type="button" class="tsa-ghost" data-tsa="cancel-setup">Done</button></div>';
   }
   function setupHtml() {
@@ -1703,8 +1743,13 @@
         'script does not need it. Create one in Torn: Settings → API Keys → ' +
         'Create New Key → Limited Access.</p>' +
         '<p>The key is stored only in Tampermonkey GM storage on this ' +
-        'browser and sent only to api.torn.com. Your holdings never leave ' +
-        'your browser.</p>' +
+        'browser. It is sent to api.torn.com for your own data, and — ' +
+        'at each session renewal, about every 15 minutes while the ' +
+        'panel is open — to the Market Edge server in the encrypted ' +
+        'request body, only ' +
+        'to verify this Torn ID is really yours. The server checks it ' +
+        'with Torn and discards it: never stored, never logged. Your ' +
+        'holdings and bank balance never leave your browser.</p>' +
         '<input type="password" data-tsa-api-input placeholder="Torn API key" autocomplete="off">' +
         '<button type="button" data-tsa="save-api">Save</button>' +
         '' +
