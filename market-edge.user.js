@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.4.5
+// @version      1.4.6
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,12 +22,13 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.4.1 — by Bad-R [2733604].
+ * Market Edge 1.4.6 — by Bad-R [2733604].
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
  * No free tier: 7-day trial on first use per Torn ID, then paid
- * (launch: 1 Xanax = 30 days; normal 1 Xanax = 15 days). Expired =
+ * (during the launch promo, each 1 Xanax sent adds 30 days;
+ * after the promo ends, each 1 Xanax sent adds 15 days). Expired =
  * locked panel with payment instructions only.
  *
  * Disclosure: This script connects to a private advisor server at
@@ -96,7 +97,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.4.5';
+  const VERSION = '1.4.6';
   const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
   const SERVER = 'https://api.badr-labs.com';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
@@ -189,14 +190,22 @@
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const num = v => (v == null || v === '' || !isFinite(Number(v))) ? null : Number(v);
-  const fmtPrice = v => { const n = num(v); return n == null ? '—' : n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); };
+  // Locale-independent: some browsers/Torn locales render a comma
+  // decimal separator (PRN $640,26 beside blended $640.26). Always
+  // thousands commas + period decimals, in every locale.
+  const fmtGrouped = (n, decimals) => {
+    const fixed = Math.abs(n).toFixed(decimals);
+    const [whole, frac] = fixed.split('.');
+    return (n < 0 ? '-' : '') + whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (frac ? '.' + frac : '');
+  };
+  const fmtPrice = v => { const n = num(v); return n == null ? '—' : fmtGrouped(n, 2); };
   const fmtShares = v => {
     const n = num(v); if (n == null) return '—';
     if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(n % 1e6 === 0 ? 0 : 2).replace(/\.?0+$/, '') + 'm';
     if (Math.abs(n) >= 1e3) return (n / 1e3).toFixed(n % 1e3 === 0 ? 0 : 1).replace(/\.0$/, '') + 'k';
     return String(Math.round(n));
   };
-  const fmtInt = v => { const n = num(v); return n == null ? '—' : Math.round(n).toLocaleString('en-US'); };
+  const fmtInt = v => { const n = num(v); return n == null ? '—' : fmtGrouped(Math.round(n), 0); };
   const fmtMoney = v => {
     const n = num(v); if (n == null) return '—';
     if (Math.abs(n) >= 1e9) return '$' + (n / 1e9).toFixed(2) + 'B';
@@ -208,7 +217,7 @@
   // Full dollars for arithmetic lines (funding): rounded millions
   // do not add up at small numbers (1.2M + 439.6k - 1.6M != 129.6k
   // on screen), so every term and the result print exact.
-  const fmtMoneyExact = v => { const n = num(v); return n == null ? '—' : '$' + Math.round(n).toLocaleString('en-US'); };
+  const fmtMoneyExact = v => { const n = num(v); return n == null ? '—' : '$' + fmtGrouped(Math.round(n), 0); };
   // Money typed by the player: plain digits with/without commas, or
   // k/m/b shorthand in either case (60M -> 60000000, 1.5b -> 1.5e9).
   // Empty means 0 (clear). Anything unparseable returns null so the
@@ -1249,6 +1258,8 @@
     #tsa-panel .tsa-nb-head{font-size:9px;color:#666;text-transform:uppercase;border-bottom:1px solid #2a2a2a;background:#111}
     #tsa-panel .tsa-nb-row{border-bottom:1px solid #242424;cursor:pointer;min-width:0}
     #tsa-panel .tsa-nb-row:hover{background:#1e1e1e}
+    #tsa-panel .tsa-nb-row>*{min-width:0}
+    #tsa-panel .tsa-aff{display:inline-block;white-space:nowrap;color:#81c784;border:1px solid rgba(76,175,80,.45);border-radius:8px;padding:0 5px}
     #tsa-panel .tsa-nb-row.tsa-wait{opacity:.62}
     #tsa-panel .tsa-nb-row .tsa-badge{flex:none;width:100%;min-width:0;box-sizing:border-box}
     #tsa-panel .tsa-banknote{padding:5px 9px;font-size:9.5px;line-height:1.35;color:#e8c97a;background:rgba(255,193,7,.07);border-bottom:1px solid #2a2a2a}
@@ -1602,7 +1613,7 @@
     const sub = state.subscription;
     if (!sub) return '';
     const payee = sub.payee || { name: 'Bad-R', id: 2733604 };
-    const price = '1 Xanax = ' + sub.days_per_xanax + ' days' +
+    const price = 'Each 1 Xanax adds ' + sub.days_per_xanax + ' days' +
       (sub.launch_promo ? ' (launch offer; normally 1 Xanax = ' + sub.normal_days_per_xanax + ' days)' : '');
     if (state.locked || !sub.active) {
       return '<div class="tsa-setup"><p><b>Your subscription has expired.</b></p>' +
@@ -1645,7 +1656,7 @@
     const sub = state.subscription;
     if (!sub) return '';
     const payee = sub.payee || { name: 'Bad-R', id: 2733604 };
-    const price = '1 Xanax = ' + sub.days_per_xanax + ' days' +
+    const price = 'Each 1 Xanax adds ' + sub.days_per_xanax + ' days' +
       (sub.launch_promo ? ' (launch offer; normally 1 Xanax = ' + sub.normal_days_per_xanax + ' days)' : '');
     if (isUnlimited(sub)) {
       return '<p><b>Unlimited access</b> — lifetime, no expiry.</p>' +
@@ -2261,7 +2272,7 @@
       const { s, info } = r;
       const aff = typeof affOverride === 'string' ? affOverride
         : funds == null || info.next.cost == null ? ''
-        : affordable(r) ? ' · <span style="color:#81c784">affordable</span>'
+        : affordable(r) ? ' · <span class="tsa-aff">affordable</span>'
         : ' · short ' + fmtMoney(info.next.cost - funds);
       return '<div class="tsa-nb-row' + (r.stretched ? ' tsa-wait' : '') + '" data-tsa-open="' + esc(s.acronym || '') + '">' +
         '<span><b style="color:#fff">' + (i + 1) + '. ' + esc(s.acronym || '?') + '</b>' +
@@ -2412,7 +2423,7 @@
             '<span><b style="color:#fff">' + esc(r.s.acronym || '?') + '</b></span>' +
             '<span class="tsa-nb-sub">' + esc(r.s.benefit_name || 'passive perk') +
             '<br>' + fmtMoney(st) + ' · live 7 days after completion' +
-            (funds != null && st != null ? (st <= funds ? ' · <span style="color:#81c784">affordable</span>' : ' · short ' + fmtMoney(st - funds)) : '') +
+            (funds != null && st != null ? (st <= funds ? ' · <span class="tsa-aff">affordable</span>' : ' · short ' + fmtMoney(st - funds)) : '') +
             '</span><span class="tsa-num">passive</span>' +
             '<span class="tsa-badge tsa-b-HOLD" style="flex:none;width:100%;min-width:0;box-sizing:border-box">FIRST BLOCK</span>' +
             muteBtnHtml(r.s) + '</div>';
@@ -2439,7 +2450,7 @@
         ? ' — plain BUY NEXT: new cash cannot go into the bank until maturity, so bank APR is not compared. Bank money is never counted as liquid.'
         : ' — BUY NEXT · BANK FIRST means the next block is below that APR; fill the bank first. Bank money is never counted as liquid.') +
         (bankMaturityNote(rows) ? ' ' + esc(bankMaturityNote(rows)) : '') +
-        ' Bank lock is auto-detected on this device (override in Settings).</div>';
+        ' Bank lock is auto-detected on this device and re-detects on each device you use (override in Settings).</div>';
     }
     return html;
   }
