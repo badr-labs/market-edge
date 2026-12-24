@@ -12,7 +12,7 @@ Server-fed Torn stock signals by **Bad-R [2733604]**.
 - P/L is net of Torn's 0.1% sell fee, with break-even sell price per lot; SELL only shows when selling is net profitable
 - Read-only advice — never trades
 - Torn bank is one investment at a time: while yours is locked until maturity no new money can go in, so badges read plain **BUY NEXT** with a "bank locked until …" note. When unlocked, next blocks below the best offered bank term APR read **BUY NEXT · BANK FIRST** (best term across all durations, personal merit factor self-calibrated on your device, labelled base APR until calibrated; balance never sent to the server or stored; manual override in Settings). Desktop + Torn PDA run concurrently (up to 3 devices)
-- 7-day free trial on first use, then 1 Xanax = 15 days (launch: 1 Xanax = 30 days)
+- 7-day free trial on first use, then 1 Xanax = 10 days
 - Send Xanax directly to Bad-R [2733604]; automated within a minute, bulk OK, no trade/parcels, no note needed
 
 ## Install (one click)

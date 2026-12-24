@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.4.6
+// @version      1.4.7
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,13 +22,12 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.4.6 — by Bad-R [2733604].
+ * Market Edge 1.4.7 — by Bad-R [2733604].
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
- * No free tier: 7-day trial on first use per Torn ID, then paid
- * (during the launch promo, each 1 Xanax sent adds 30 days;
- * after the promo ends, each 1 Xanax sent adds 15 days). Expired =
+ * No free tier: 7-day trial on first use per Torn ID, then paid:
+ * each 1 Xanax sent adds 10 days. Expired =
  * locked panel with payment instructions only.
  *
  * Disclosure: This script connects to a private advisor server at
@@ -97,7 +96,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.4.6';
+  const VERSION = '1.4.7';
   const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
   const SERVER = 'https://api.badr-labs.com';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
@@ -1613,8 +1612,7 @@
     const sub = state.subscription;
     if (!sub) return '';
     const payee = sub.payee || { name: 'Bad-R', id: 2733604 };
-    const price = 'Each 1 Xanax adds ' + sub.days_per_xanax + ' days' +
-      (sub.launch_promo ? ' (launch offer; normally 1 Xanax = ' + sub.normal_days_per_xanax + ' days)' : '');
+    const price = 'Each 1 Xanax adds ' + sub.days_per_xanax + ' days';
     if (state.locked || !sub.active) {
       return '<div class="tsa-setup"><p><b>Your subscription has expired.</b></p>' +
         '<p>You can extend it for ' + esc(price) + '.</p>' +
@@ -1656,8 +1654,7 @@
     const sub = state.subscription;
     if (!sub) return '';
     const payee = sub.payee || { name: 'Bad-R', id: 2733604 };
-    const price = 'Each 1 Xanax adds ' + sub.days_per_xanax + ' days' +
-      (sub.launch_promo ? ' (launch offer; normally 1 Xanax = ' + sub.normal_days_per_xanax + ' days)' : '');
+    const price = 'Each 1 Xanax adds ' + sub.days_per_xanax + ' days';
     if (isUnlimited(sub)) {
       return '<p><b>Unlimited access</b> — lifetime, no expiry.</p>' +
         '<p style="color:#888">By Bad-R [2733604] · © Bad-R. All rights reserved.</p>';
