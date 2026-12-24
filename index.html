@@ -12,7 +12,7 @@
 <tr><th scope="row">Data Storage</th><td>Persistent - until account deletion. Torn ID, device token, trial and subscription dates are held on the Market Edge server. Your API key, holdings, lots, cash, vault, bank lock state, valuations and muted list stay in your browser.</td></tr>
 <tr><th scope="row">Data Sharing</th><td>Service owners.</td></tr>
 <tr><th scope="row">Purpose of Use</th><td>Competitive advantage [Stock block buy and sell signals for your own account]. Personal gain [Paid subscription, 1 Xanax per 10 days].</td></tr>
-<tr><th scope="row">Key Storage &amp; Sharing</th><td>Not stored and not shared. Your key is sent to the Market Edge server through Cloudflare at each session renewal only to confirm your Torn ID. It is held in memory as a one-way hash for about a minute, then discarded, and is never written to a database or a log.</td></tr>
+<tr><th scope="row">Key Storage &amp; Sharing</th><td>Not stored and not shared. Your key never leaves your browser for Market Edge: it is used only in your browser to call api.torn.com for your own data, and is never sent to the Market Edge server.</td></tr>
 <tr><th scope="row">Key Access Level</th><td>Limited. user: profile, stocks, money. torn: stocks, bank.</td></tr>
 </tbody>
 </table>

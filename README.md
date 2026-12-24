@@ -2,6 +2,7 @@
 
 Server-fed Torn stock signals by **Bad-R [2733604]**.
 
+- v1.4.9: API key no longer sent to the Market Edge server — session renewals send only Torn ID, script version and device token; key never leaves your browser for Market Edge
 - v1.4.8: Torn API ToS disclosure table shown wherever a key is entered (panel setup, panel Settings, install page); key transport wording corrected to HTTPS in the request body, through Cloudflare
 - v1.4.7: subscription simplified to a single rate, 1 Xanax = 10 days, no promo
 - v1.4.6: locale-independent price formatting, affordable pill, header and pricing wording
@@ -11,7 +12,7 @@ Server-fed Torn stock signals by **Bad-R [2733604]**.
 - v1.2.2: Next-tab Ready / Wait for dip labels are clickable filters too (own persisted choice, click again to clear); ALL pill is just "ALL" + count so the pill row stays on one line; sort reads "Sort: Signal"
 - v1.2.1: the BUY / HOLD / SELL/AVOID summary labels are clickable filters with counts (BUY covers BUY NEXT too); click again or ALL to clear, choice persists after refresh
 - Benefit-block ROI, buy@/sell@, percentiles, long/swing/day signals, next-block planner
-- Holdings, lots and P/L stay in your browser. Your Torn API key is kept in this browser, in Tampermonkey storage. It is sent to api.torn.com to fetch your own data, and once at each session renewal it is sent through the Market Edge server's Cloudflare Worker to the server, only to confirm that the key belongs to your Torn ID. The server uses it for that check and does not store or log it.
+- Holdings, lots and P/L stay in your browser. Your Torn API key is kept in this browser, in Tampermonkey storage, and never leaves your browser for Market Edge: it is used only in your browser to call api.torn.com to fetch your own data (including reading your Torn ID), and is never sent to the Market Edge server.
 - P/L is net of Torn's 0.1% sell fee, with break-even sell price per lot; SELL only shows when selling is net profitable
 - Read-only advice — never trades
 - Torn bank is one investment at a time: while yours is locked until maturity no new money can go in, so badges read plain **BUY NEXT** with a "bank locked until …" note. When unlocked, next blocks below the best offered bank term APR read **BUY NEXT · BANK FIRST** (best term across all durations, personal merit factor self-calibrated on your device, labelled base APR until calibrated; balance never sent to the server or stored; manual override in Settings). Desktop + Torn PDA run concurrently (up to 3 devices)
@@ -36,7 +37,7 @@ Landing page: `index.html` in this repo (enable GitHub Pages: Settings → Pages
 Updates are automatic via @updateURL. Trial starts on first use.
 
 ## Disclosure
-Connects to api.badr-labs.com over HTTPS for signals. Sends your Torn ID, script version, and a random device token. Your Torn API key is kept in this browser, in Tampermonkey storage. It is sent to api.torn.com to fetch your own data, and once at each session renewal it is sent through the Market Edge server's Cloudflare Worker to the server, only to confirm that the key belongs to your Torn ID. The server uses it for that check and does not store or log it. No messages or codes, ever: sending Xanax is the only action, credited automatically by your Torn ID. Holdings/cash/trades and your bank balance never leave your browser (bank lock state is computed locally; balance is never stored).
+Connects to api.badr-labs.com over HTTPS for signals. Sends your Torn ID, script version, and a random device token. Your Torn API key is kept in this browser, in Tampermonkey storage, and never leaves your browser for Market Edge: it is used only in your browser to call api.torn.com to fetch your own data (including reading your Torn ID), and is never sent to the Market Edge server. No messages or codes, ever: sending Xanax is the only action, credited automatically by your Torn ID. Holdings/cash/trades and your bank balance never leave your browser (bank lock state is computed locally; balance is never stored).
 
 © Bad-R [2733604]. All rights reserved. Proprietary — no redistribution without permission.
 
