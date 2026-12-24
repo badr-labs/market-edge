@@ -2,6 +2,9 @@
 
 Server-fed Torn stock signals by **Bad-R [2733604]**.
 
+- v1.4.8: Torn API ToS disclosure table shown wherever a key is entered (panel setup, panel Settings, install page); key transport wording corrected to HTTPS in the request body, through Cloudflare
+- v1.4.7: subscription simplified to a single rate, 1 Xanax = 10 days, no promo
+- v1.4.6: locale-independent price formatting, affordable pill, header and pricing wording
 - v1.4.5: Change API key button + Settings key field actually work (Clear also clears session); Limited Access is enough, Full works but is more than this needs; offline banner names its reason
 - v1.4.0: Advice pill, MCS/EVL/CBD your-valuation settings, passive separation, tab help
 - v1.3.0: locked bank rate shown as information only (badges stay plain BUY NEXT while locked); at maturity the Next tab compares the best ready next block against the best bank APR available then

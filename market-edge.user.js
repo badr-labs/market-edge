@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.4.7
+// @version      1.4.8
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.4.7 — by Bad-R [2733604].
+ * Market Edge 1.4.8 — by Bad-R [2733604].
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
@@ -40,7 +40,8 @@
  * subscription), the server confirms the ID is really yours at
  * every session renewal -- about every 15 minutes while the panel
  * is open. This script sends your Torn API key to the Market Edge
- * server in the encrypted request body (never in a URL); the server
+ * server over HTTPS in the request body, through Cloudflare (never
+ * in a URL); the server
  * asks api.torn.com whose key it is, checks it matches your Torn
  * ID, and discards the key immediately: it is never stored and
  * never logged (a successful check is remembered in server memory
@@ -96,7 +97,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.4.7';
+  const VERSION = '1.4.8';
   const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
   const SERVER = 'https://api.badr-labs.com';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
@@ -108,6 +109,7 @@
   const K = {
     version: 'tsa_srv_client_version',
     apiKey: 'tsa_srv_api_key',
+    deadKey: 'tsa_srv_dead_key', // fingerprint of a key Torn/server rejected; local only
     apiSkipped: 'tsa_srv_api_skipped',
     session: 'tsa_srv_session',
     payload: 'tsa_srv_payload',
@@ -164,6 +166,7 @@
     backoffKind: null,      // 'rate' | 'superseded' | 'auth' | 'failure'
     consecutiveFailures: 0, // drives exponential backoff; reset on success
     supersededStreak: 0,    // consecutive refreshes hit by session_superseded
+    deadKey: null,          // {fp, code, at} of a key that must not be used again
     subscription: null,     // {status:trial|active|unlimited|expired, unlimited, expires_at, days_per_xanax, payee}
     locked: false,          // expired: payment instructions only, no signals
     bankMode: 'auto',       // auto | locked | unlocked (manual overrides)
@@ -310,6 +313,63 @@
   }
   async function clearSession() { await gmSet(K.session, ''); }
 
+  // ---------- dead API key ----------
+  // Torn errors 2, 10, 13 and 18 mean the key itself is bad, and the
+  // server's invalid_api_key / identity_mismatch at renewal means the
+  // same. One such answer is enough: the key is remembered as dead by
+  // fingerprint (never the key itself), so a reload cannot put it back
+  // on the wire. A different saved key, or clearing, resets it.
+  const DEAD_KEY_CODES = [2, 10, 13, 18];
+  async function keyFingerprint(key) {
+    const s = String(key || '');
+    try {
+      if (typeof crypto !== 'undefined' && crypto.subtle && crypto.subtle.digest &&
+          typeof TextEncoder !== 'undefined') {
+        const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+        return Array.from(new Uint8Array(buf)).slice(0, 12)
+          .map(b => b.toString(16).padStart(2, '0')).join('');
+      }
+    } catch (e) { /* fall through to the local hash */ }
+    let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+      h2 = (h2 + Math.imul(c, i + 1)) >>> 0;
+    }
+    return ('00000000' + h1.toString(16)).slice(-8) + ('00000000' + h2.toString(16)).slice(-8);
+  }
+  function deadKeyText(rec) {
+    const code = rec && rec.code != null ? String(rec.code) : '';
+    const why = code === 'invalid_api_key'
+        ? 'the Market Edge server rejected it at session renewal'
+      : code === 'identity_mismatch'
+        ? 'it belongs to a different Torn account than the ID this script is using'
+      : 'Torn returned error ' + code + ' for it';
+    return 'Stopped: this API key is marked dead because ' + why +
+      '. No Torn calls and no session renewals are made with it. Save a different key in Settings to start again.';
+  }
+  async function markKeyDead(code) {
+    const key = String(await gmGet(K.apiKey, '') || '').trim();
+    if (!key) return;
+    const rec = { fp: await keyFingerprint(key), code: String(code == null ? '' : code), at: Date.now() };
+    state.deadKey = rec;
+    await gmSet(K.deadKey, JSON.stringify(rec));
+    state.banner = { kind: 'error', action: 'api', text: deadKeyText(rec) };
+  }
+  async function keyIsDead() {
+    const stored = parseStored(await gmGet(K.deadKey, null), null);
+    if (!stored || !stored.fp) { state.deadKey = null; return false; }
+    const key = String(await gmGet(K.apiKey, '') || '').trim();
+    if (!key) { state.deadKey = null; await gmSet(K.deadKey, ''); return false; }
+    if (await keyFingerprint(key) !== stored.fp) {
+      // A different key is saved: the old verdict no longer applies.
+      state.deadKey = null; await gmSet(K.deadKey, '');
+      return false;
+    }
+    state.deadKey = stored;
+    return true;
+  }
+
   // ---------- session / advisor ----------
   async function grabTornId() {
     const cached = Number(await gmGet(K.uid, 0)) || null;
@@ -336,6 +396,7 @@
     return t;
   }
   async function getSession(forceNew) {
+    if (await keyIsDead()) { const e = new Error('api_key_dead'); e.status = 401; throw e; }
     if (!forceNew) {
       const cached = parseStored(await gmGet(K.session, null), null);
       if (cached && cached.token && cached.expires_at &&
@@ -359,6 +420,8 @@
       data: JSON.stringify(sessionBody),
     });
     if (res.status === 401 || res.status === 403) {
+      const code = serverErrorCode(res);
+      if (code === 'invalid_api_key' || code === 'identity_mismatch') await markKeyDead(code);
       await clearSession(); // bad key/mismatch: re-verify cleanly next attempt
     }
     // 503 (Torn throttle/outage): keep the cached session -- it may
@@ -423,6 +486,11 @@
     if (force) { state.lastManualAt = now; state.backoffUntil = 0; state.backoffKind = null; }
     if (!String(await gmGet(K.apiKey, '') || '').trim() &&
         !Number(await gmGet(K.uid, 0))) { state.setup = 'api'; render(); return; }
+    if (await keyIsDead()) {
+      // Marked dead: no session renewal, no Torn call, just the reason.
+      state.banner = { kind: 'error', action: 'api', text: deadKeyText(state.deadKey) };
+      render(); return;
+    }
 
     state.loading = true;
     state.refreshing = !!force;
@@ -562,6 +630,8 @@
           text: authBanner(503, 'verification_unavailable') +
             (state.payload ? ' Showing last data from ' + fmtTime(state.payload.generated_at) + '.' : ''),
         };
+      } else if (e && /api_key_dead/.test(e.message || '')) {
+        state.banner = { kind: 'error', action: 'api', text: deadKeyText(state.deadKey) };
       } else if (e && (e.status === 401 || e.status === 403)) {
         await clearSession();
         state.greyed = !!state.payload;
@@ -634,6 +704,11 @@
   let tornCallChain = Promise.resolve();
   function tornXhr(url) {
     const run = async () => {
+      if (await keyIsDead()) {
+        // A dead key never reaches Torn again: no call, no retry.
+        return { status: 0, headers: '', text: '', dead: true,
+          json: { error: { code: 0, error: 'API key stopped on this device (marked dead)' } } };
+      }
       if (Date.now() < tornBackoffUntil) {
         return { status: 429, headers: '', json: { error: { code: 5, error: 'Too many requests (local backoff)' } }, text: '' };
       }
@@ -643,6 +718,7 @@
       const res = await xhr('GET', url);
       const code = res.json && res.json.error && Number(res.json.error.code);
       if (res.status === 429 || code === 5) tornBackoffUntil = Date.now() + retryAfterMs(res);
+      if (DEAD_KEY_CODES.includes(code)) await markKeyDead(code);
       return res;
     };
     const p = tornCallChain.then(run, run);
@@ -881,12 +957,17 @@
     try {
       let res = await tornXhr('https://api.torn.com/v2/user/stocks?key=' + encodeURIComponent(apiKey));
       let holdings = res.json ? parseHoldings(res.json) : {};
-      if (!Object.keys(holdings).length) {
+      // The v1 fallback is for a v2 shape we could not read, never for
+      // an error answer: an error means the key or the read failed, and
+      // asking again on the old endpoint only repeats it.
+      if (!(res.json && res.json.error) && !Object.keys(holdings).length) {
         res = await tornXhr('https://api.torn.com/user/?selections=stocks&key=' + encodeURIComponent(apiKey));
         if (res.json) holdings = parseHoldings(res.json);
       }
       if (res.json && res.json.error) {
-        state.banner = { kind: 'warn', action: 'api', text: Number(res.json.error.code) === 16 ? 'Holdings unavailable: Torn API error 16 (access level too low) — a Minimal Access key cannot read holdings. If your key is Minimal, create a Limited Access key (Torn Settings → API Keys → Create New Key → Limited Access), then tap Change API key and save the new key here. Limited is enough; Full works but is more than this needs. Signals still shown.' : 'Holdings unavailable: Torn API error ' + (res.json.error.code || '') + ' — check the API key (Limited Access is enough; Minimal is too low — replace it via Change API key; Full works but is more than this needs). Signals still shown.' };
+        state.banner = state.deadKey
+          ? { kind: 'error', action: 'api', text: deadKeyText(state.deadKey) }
+          : { kind: 'warn', action: 'api', text: Number(res.json.error.code) === 16 ? 'Holdings unavailable: Torn API error 16 (access level too low) — a Minimal Access key cannot read holdings. If your key is Minimal, create a Limited Access key (Torn Settings → API Keys → Create New Key → Limited Access), then tap Change API key and save the new key here. Limited is enough; Full works but is more than this needs. Signals still shown.' : 'Holdings unavailable: Torn API error ' + (res.json.error.code || '') + ' — check the API key (Limited Access is enough; Minimal is too low — replace it via Change API key; Full works but is more than this needs). Signals still shown.' };
       } else {
         state.holdings = holdings;
         state.holdingsCheckedAt = Date.now();
@@ -1269,6 +1350,11 @@
     #tsa-panel .tsa-setup input{width:100%;padding:7px 8px;background:#0f0f0f;border:1px solid #444;border-radius:4px;color:#fff;margin-bottom:8px}
     #tsa-panel .tsa-setup button{background:#4caf50;border:none;border-radius:4px;color:#000;font-weight:600;cursor:pointer;padding:6px 14px;margin:0 6px 6px 0}
     #tsa-panel .tsa-setup button.tsa-ghost{background:#2a2a2a;color:#ccc;font-weight:400}
+    #tsa-panel .tsa-tos{width:100%;border-collapse:collapse;margin:2px 0 10px;font-size:10px;line-height:1.4;table-layout:fixed}
+    #tsa-panel .tsa-tos caption{caption-side:top;text-align:left;font-size:9px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;color:#777;padding:0 0 4px}
+    #tsa-panel .tsa-tos th,#tsa-panel .tsa-tos td{border:1px solid #3a3a3a;padding:4px 5px;vertical-align:top;text-align:left;overflow-wrap:anywhere}
+    #tsa-panel .tsa-tos th{width:34%;font-weight:700;color:#ddd;background:#1e1e1e}
+    #tsa-panel .tsa-tos td{color:#bbb}
     #tsa-panel .tsa-lots{color:#999;font-size:9.5px;margin-top:3px;line-height:1.35;overflow-wrap:anywhere}
     #tsa-panel .tsa-lots .tsa-pl-pos{color:#81c784}
     #tsa-panel .tsa-lots .tsa-pl-neg{color:#ef9a9a}
@@ -1314,6 +1400,9 @@
     #tsa-panel.tsa-light .tsa-setup p{color:#333}
     #tsa-panel.tsa-light .tsa-setup input{background:#fff;border-color:#c9c9c2;color:#111}
     #tsa-panel.tsa-light .tsa-setup button.tsa-ghost{background:#e6e6e0;color:#333}
+    #tsa-panel.tsa-light .tsa-tos caption{color:#666}
+    #tsa-panel.tsa-light .tsa-tos th{background:#ececea;color:#222;border-color:#cfcfc9}
+    #tsa-panel.tsa-light .tsa-tos td{color:#333;border-color:#cfcfc9}
     #tsa-panel.tsa-light .tsa-lots{color:#666}
     #tsa-panel.tsa-light .tsa-progress{background:#ddd}
     #tsa-panel.tsa-light .tsa-empty{color:#777}
@@ -1511,6 +1600,7 @@
       await gmSet(K.apiKey, v);
       await gmSet(K.apiSkipped, '');
       await gmSet(K.session, ''); await gmSet(K.uid, '');
+      await gmSet(K.deadKey, ''); state.deadKey = null; // a new key gets its own chance
       state.setup = null; state.banner = null; state.locked = false;
       render();
       state.lastAttemptAt = 0; resetRetryState(); refresh(true);
@@ -1524,6 +1614,7 @@
       if (!state.payload) { state.lastAttemptAt = 0; refresh(true); }
     } else if (act === 'clear-api') {
       await gmSet(K.apiKey, ''); await gmSet(K.apiSkipped, ''); await gmSet(K.session, ''); await gmSet(K.uid, '');
+      await gmSet(K.deadKey, ''); state.deadKey = null;
       state.holdings = {}; state.livePrices = {}; state.livePricesAt = 0;
       state.bankLocked = null; state.bankUntil = null; state.bankLockedRate = null; state.bankFactor = null; state.bankBestBase = null; state.bankCheckedAt = 0; state.bankRatesCheckedAt = 0; state.holdingsCheckedAt = 0; state.cash = null; state.vault = null; state.moneyCheckedAt = 0; await gmSet(K.bankDetected, ''); await gmSet(K.cacheHoldings, ''); state.setup = null;
       render();
@@ -1666,6 +1757,21 @@
       '<p style="color:#888">By Bad-R [2733604] · © Bad-R. All rights reserved.</p>';
   }
 
+  // Torn's API terms require this five-column disclosure table wherever a
+  // player enters their key, so it sits under both key boxes. Same wording
+  // as the install page and the launch post.
+  const TOS_ROWS = [
+    ['Data Storage', 'Persistent - until account deletion. Torn ID, device token, trial and subscription dates are held on the Market Edge server. Your API key, holdings, lots, cash, vault, bank lock state, valuations and muted list stay in your browser.'],
+    ['Data Sharing', 'Service owners.'],
+    ['Purpose of Use', 'Competitive advantage [Stock block buy and sell signals for your own account]. Personal gain [Paid subscription, 1 Xanax per 10 days].'],
+    ['Key Storage & Sharing', 'Not stored and not shared. Your key is sent to the Market Edge server through Cloudflare at each session renewal only to confirm your Torn ID. It is held in memory as a one-way hash for about a minute, then discarded, and is never written to a database or a log.'],
+    ['Key Access Level', 'Limited. user: profile, stocks, money. torn: stocks, bank.']
+  ];
+  function tosTableHtml() {
+    return '<table class="tsa-tos"><caption>Torn API ToS disclosure</caption><tbody>' +
+      TOS_ROWS.map(r => '<tr><th scope="row">' + esc(r[0]) + '</th><td>' +
+        esc(r[1]) + '</td></tr>').join('') + '</tbody></table>';
+  }
   function apiKeySettingsHtml() {
     return '<p><b>Torn API key</b></p>' +
       '<p><b>Limited Access is enough; Full Access works but is more ' +
@@ -1673,11 +1779,13 @@
       'holdings/money cannot be read) — if your key is Minimal, create a ' +
       'Limited Access key in Torn: Settings ' +
       '→ API Keys → Create New Key → Limited Access. Stored only in ' +
-      'Tampermonkey GM storage on this browser; sent to the Market Edge ' +
-      'server only at session renewal to verify your Torn ID, then discarded.</p>' +
+      'Tampermonkey GM storage on this browser; sent over HTTPS to the ' +
+      'Market Edge server through Cloudflare at each session renewal to ' +
+      'verify your Torn ID, then discarded.</p>' +
       '<input type="password" data-tsa-settings-api-input placeholder="New Torn API key (Limited Access)" autocomplete="off">' +
       '<button type="button" data-tsa="save-api">Save / change key</button>' +
-      '<button type="button" class="tsa-ghost" data-tsa="clear-api">Clear saved key</button>';
+      '<button type="button" class="tsa-ghost" data-tsa="clear-api">Clear saved key</button>' +
+      tosTableHtml();
   }
   function valuationSettingsHtml() {
     const stocks = (state.payload && state.payload.stocks) || [];
@@ -1769,17 +1877,18 @@
         'key is Minimal, create a Limited Access key in Torn: Settings → API Keys → ' +
         'Create New Key → Limited Access.</p>' +
         '<p>The key is stored only in Tampermonkey GM storage on this ' +
-        'browser. It is sent to api.torn.com for your own data, and — ' +
-        'at each session renewal, about every 15 minutes while the ' +
-        'panel is open — to the Market Edge server in the encrypted ' +
-        'request body, only ' +
-        'to verify this Torn ID is really yours. The server checks it ' +
-        'with Torn and discards it: never stored, never logged. Your ' +
-        'holdings and bank balance never leave your browser.</p>' +
+        'browser. It is sent to api.torn.com for your own data, and at ' +
+        'each session renewal, about every 15 minutes while the panel ' +
+        'is open, it goes over HTTPS in the request body to the Market ' +
+        'Edge server, through Cloudflare, only to verify this Torn ID ' +
+        'is really yours. The server checks it with Torn and discards ' +
+        'it: never stored, never logged. Your holdings and bank ' +
+        'balance never leave your browser.</p>' +
         '<input type="password" data-tsa-api-input placeholder="Torn API key" autocomplete="off">' +
         '<button type="button" data-tsa="save-api">Save</button>' +
         '' +
         '<button type="button" class="tsa-ghost" data-tsa="clear-api">Clear saved key</button>' +
+        tosTableHtml() +
         '</div>';
     }
     if (state.setup === 'settings') {
