@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.4.10
+// @version      1.4.11
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.4.10 — by Bad-R [2733604].
+ * Market Edge 1.4.9 — by Bad-R [2733604].
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
@@ -92,7 +92,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.4.10';
+  const VERSION = '1.4.11';
   const SELL_FEE_RATE = 0.001; // Torn: 0.1% fee on selling shares; buying has no tax
   const SERVER = 'https://api.badr-labs.com';
   const REFRESH_MS = 60_000; // advisor refresh at most once a minute
@@ -2538,45 +2538,19 @@
   }
 
   // Click a card/row: scroll Torn's own stock row into view and open it.
-  // PDA/mobile Torn uses different row markup and the full-width panel
-  // would cover the opened stock, so: broaden the row search beyond
-  // desktop ul.stock___ rows, fire a full tap sequence on the name/logo
-  // cell (React rows often ignore a bare synthetic .click()), then
-  // minimise our panel on narrow screens so the stock is visible.
   function openStockInPage(acr) {
     const q = String(acr || '').trim().toUpperCase();
     if (!q) return;
-    const word = new RegExp('\\b' + q + '\\b');
-    const candidates = Array.from(document.querySelectorAll(
-      'ul[class*="stock___"], li[class*="stock___"], div[class*="stock___"], [class*="stockRow"], [data-stock], [data-acronym]'))
-      .filter(r => !(panel && panel.contains(r)));
-    const matches = candidates.filter(r => {
-      const img = r.querySelector('img[alt]');
+    const rows = Array.from(document.querySelectorAll('ul[class*="stock___"]'));
+    const target = rows.find(r => {
+      const img = r.querySelector('img[alt], [class*="logo"]');
       const txt = (r.textContent || '').toUpperCase();
-      return String(r.getAttribute('data-acronym') || '').toUpperCase() === q ||
-        (img && word.test(String(img.alt || '').toUpperCase())) ||
-        word.test(txt.slice(0, 300));
+      return (img && String(img.alt || '').toUpperCase().includes(q)) || new RegExp('\\b' + q + '\\b').test(txt.slice(0, 200));
     });
-    // Prefer the smallest matching row (the stock itself, not a wrapper).
-    matches.sort((a, b) => (a.textContent || '').length - (b.textContent || '').length);
-    const target = matches[0];
     if (!target) return;
-    const cell = target.querySelector(
-      'li[data-name="ownedTab"], li#ownedTab, li[class*="stockOwned___"], ' +
-      '[class*="logo"], [class*="name"], img[alt], li') || target;
     try { target.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) { /* older browser */ }
-    setTimeout(() => {
-      ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(type => {
-        try {
-          cell.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
-        } catch (e) { /* ignore */ }
-      });
-      if (window.innerWidth <= 900 && panel && !panel.classList.contains('tsa-min')) {
-        panel.classList.add('tsa-min');
-        const minBtn = panel.querySelector('[data-tsa="min"]');
-        if (minBtn) minBtn.textContent = '+';
-      }
-    }, 350);
+    const cell = target.querySelector('li[data-name="ownedTab"], li#ownedTab, li[class*="stockOwned___"]');
+    (cell || target.querySelector('li') || target).click();
   }
 
   function render() {
