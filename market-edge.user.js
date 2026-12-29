@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary — all rights reserved; no redistribution without permission
-// @version      1.4.11
+// @version      1.4.12
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -2541,15 +2541,27 @@
   function openStockInPage(acr) {
     const q = String(acr || '').trim().toUpperCase();
     if (!q) return;
+    const narrow = window.innerWidth <= 900;
     const rows = Array.from(document.querySelectorAll('ul[class*="stock___"]'));
     const target = rows.find(r => {
-      const img = r.querySelector('img[alt], [class*="logo"]');
+      const img = r.querySelector('img');
+      // PDA rows carry the acronym only in the logo filename (/TSB.svg)
+      // and dividend status id; name/alt are the full stock name.
+      if (img && new RegExp('/' + q + '\\.svg', 'i').test(img.getAttribute('src') || '')) return true;
+      if (r.querySelector('[id="dividendStatus' + q + '"]')) return true;
       const txt = (r.textContent || '').toUpperCase();
       return (img && String(img.alt || '').toUpperCase().includes(q)) || new RegExp('\\b' + q + '\\b').test(txt.slice(0, 200));
     });
     if (!target) return;
-    try { target.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) { /* older browser */ }
-    const cell = target.querySelector('li[data-name="ownedTab"], li#ownedTab, li[class*="stockOwned___"]');
+    if (narrow && panel && !panel.classList.contains('tsa-min')) {
+      panel.classList.add('tsa-min');
+      const minBtn = panel.querySelector('[data-tsa="min"]');
+      if (minBtn) minBtn.textContent = '+';
+    }
+    try { target.scrollIntoView({ behavior: narrow ? 'auto' : 'smooth', block: 'center' }); } catch (e) { /* older browser */ }
+    const cell = target.querySelector('li[data-name="ownedTab"]') ||
+      target.querySelector('li[data-name="nameTab"]') ||
+      target.querySelector('li#ownedTab, li[class*="stockOwned___"]');
     (cell || target.querySelector('li') || target).click();
   }
 
