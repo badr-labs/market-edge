@@ -2,6 +2,7 @@
 
 Server-fed Torn stock signals by **Bad-R [2733604]**.
 
+- v1.4.12, 29 Dec 2026: fixed tapping a stock in TornPDA, it now opens that stock's panel
 - v1.4.9: API key no longer sent to the Market Edge server — session renewals send only Torn ID, script version and device token; key never leaves your browser for Market Edge
 - v1.4.8: Torn API ToS disclosure table shown wherever a key is entered (panel setup, panel Settings, install page); key transport wording corrected to HTTPS in the request body, through Cloudflare
 - v1.4.7: subscription simplified to a single rate, 1 Xanax = 10 days, no promo

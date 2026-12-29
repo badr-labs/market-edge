@@ -22,7 +22,8 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.4.9 — by Bad-R [2733604].
+ * Market Edge 1.4.12 — by Bad-R [2733604].
+ * Changelog: v1.4.12, 29 Dec 2026: fixed tapping a stock in TornPDA, it now opens that stock's panel.
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
