@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary - all rights reserved; no redistribution without permission
-// @version      1.5.2
+// @version      1.5.3
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,8 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.5.2 - by Bad-R [2733604].
+ * Market Edge 1.5.3 - by Bad-R [2733604].
+ * Changelog: v1.5.3, 30 Dec 2026: Payment instructions now say to put the standalone word edge in the Xanax transfer note (case-insensitive, so edge, EDGE and Market Edge all count) - Xanax sent without it will not credit. Install and open Market Edge before sending so your Torn ID is known.
  * Changelog: v1.5.2, 30 Dec 2026: Signals now split SELL and AVOID into their own sections and filter pills - SELL means you own it and it is good to sell, HOLD and AVOID mean do not touch. Sections order Buy, Sell, Hold, Avoid.
  * Changelog: v1.5.1, 30 Dec 2026: removed the confusing Minimal Access notice from the API key guidance in Settings and first-run setup, so it no longer reads like a live error. The real error message still shows if a Minimal key is actually used.
  * Changelog: v1.5.0, 29 Dec 2026: Trades tab with total, unrealised and realised P/L (average cost, fees, win rate, full history as far as the Torn API returns, date-range picker, Open/Sold pages, CSV export); opt-in buy/sell and profit-milestone notifications with a test button; one-click Custom key creation with exactly the selections Market Edge calls (Limited still works for signals and open lots); faction balance, company funds and property vault auto-counted for affordability where permitted; smoother panel with no stutter.
@@ -31,7 +32,9 @@
  * no redistribution, resale or reverse-engineering of the service
  * without permission. Closed-beta build, subscription phase.
  * No free tier: 7-day trial on first use per Torn ID, then paid:
- * each 1 Xanax sent adds 10 days. Expired =
+ * each 1 Xanax sent with the standalone word edge in the
+ * transfer note (case-insensitive) adds 10 days; Xanax sent
+ * without it will not credit. Expired =
  * locked panel with payment instructions only.
  *
  * Disclosure: This script connects to a private advisor server at
@@ -114,7 +117,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.5.2';
+  const VERSION = '1.5.3';
   // Torn only creates Custom keys from a developer-provided link.
   // Exact selections Market Edge calls: user profile (Torn ID),
   // user stocks (holdings/open lots), user money (cash, property
@@ -2406,7 +2409,7 @@
         '<p>You can extend it for ' + esc(price) + '.</p>' +
         '<p>Send Xanax directly to <b>' + esc(payee.name) + ' [' + esc(payee.id) + ']</b>. ' +
         'Process is automated and treated within a minute. You can send in bulk. ' +
-        "Don't use trade or parcels! No note needed - your Torn ID is detected automatically.</p>" +
+        "Don't use trade or parcels! Put the standalone word <b>edge</b> in the transfer note (case-insensitive - edge, EDGE or Market Edge all count). Xanax sent without it will not credit, and cannot be credited after the fact. Already sent without it? Send again with edge in the note and it will credit normally. Xanax already credited before this change stays credited.</p>" +
         '<button type="button" data-tsa="refresh">I sent it - check again</button></div>';
     }
     if (isUnlimited(sub)) return ''; // lifetime: footer chip only
@@ -2414,7 +2417,7 @@
       return '<div class="tsa-banner tsa-info">Free trial: expires in ' +
         esc(subCountdown()) + '. Extend for ' + esc(price) +
         ' - send Xanax directly to ' + esc(payee.name) + ' [' + esc(payee.id) +
-        '] (automated, bulk OK, no trade/parcels, no note needed).</div>';
+        '] (automated, bulk OK, no trade/parcels - put the standalone word edge in the transfer note, case-insensitive; without it, no credit; already sent without it, send again with edge in the note and it will credit normally; Xanax already credited before this change stays credited).</div>';
     }
     return ''; // paid/active: unobtrusive footer chip only (see render)
   }
@@ -2450,7 +2453,7 @@
     const label = sub.status === 'trial' ? 'Free trial' : sub.active ? 'Subscription active' : 'Subscription expired';
     return '<p><b>' + esc(label) + '</b> - expires in ' + esc(subCountdown()) + '.</p>' +
       '<p>Extend for ' + esc(price) + ': send Xanax directly to <b>' + esc(payee.name) +
-      ' [' + esc(payee.id) + ']</b> (automated within a minute, bulk OK, no trade/parcels, no note needed).</p>' +
+      ' [' + esc(payee.id) + ']</b> (automated within a minute, bulk OK, no trade/parcels - put the standalone word edge in the transfer note, case-insensitive; without it, no credit; already sent without it, send again with edge in the note and it will credit normally; Xanax already credited before this change stays credited).</p>' +
       '<p style="color:#888">By Bad-R [2733604] · © Bad-R. All rights reserved.</p>';
   }
 

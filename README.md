@@ -2,6 +2,7 @@
 
 Server-fed Torn stock signals by **Bad-R [2733604]**.
 
+- v1.5.3, 30 Dec 2026: Payment instructions now say to put the standalone word edge in the Xanax transfer note (case-insensitive, so edge, EDGE and Market Edge all count) - Xanax sent without it will not credit. Install and open Market Edge before sending so your Torn ID is known
 - v1.5.2, 30 Dec 2026: Signals now split SELL and AVOID into their own sections and filter pills - SELL means you own it and it is good to sell, HOLD and AVOID mean do not touch. Sections order Buy, Sell, Hold, Avoid
 - v1.5.1, 30 Dec 2026: removed the confusing Minimal Access notice from the API key guidance in Settings and first-run setup, so it no longer reads like a live error. The real error message still shows if a Minimal key is actually used
 - v1.5.0, 29 Dec 2026: Trades tab with total, unrealised and realised P/L (average cost, fees, win rate, full history as far as the Torn API returns, date-range picker, Open/Sold pages, CSV export); opt-in buy/sell and profit-milestone notifications with a test button; one-click Custom key creation with exactly the selections Market Edge calls (Limited still works for signals and open lots); faction balance, company funds and property vault auto-counted for affordability where permitted; smoother panel with no stutter
@@ -24,7 +25,7 @@ Server-fed Torn stock signals by **Bad-R [2733604]**.
 - Read-only advice - never trades
 - Torn bank is one investment at a time: while yours is locked until maturity no new money can go in, so badges read plain **BUY NEXT** with a "bank locked until ..." note. When unlocked, next blocks below the best offered bank term APR read **BUY NEXT · BANK FIRST** (best term across all durations, personal merit factor self-calibrated on your device, labelled base APR until calibrated; balance never sent to the server or stored; manual override in Settings). Desktop + Torn PDA run concurrently (up to 3 devices)
 - 7-day free trial on first use, then 1 Xanax = 10 days
-- Send Xanax directly to Bad-R [2733604]; automated within a minute, bulk OK, no trade/parcels, no note needed
+- Install and open Market Edge first so your Torn ID is known, then send Xanax directly to Bad-R [2733604] with the standalone word edge in the transfer note (case-insensitive - edge, EDGE or Market Edge all count); automated within a minute, bulk OK, no trade/parcels. Xanax sent without edge in the note will not credit, and cannot be credited after the fact. Already sent without it? Send again with edge in the note and it will credit normally. Xanax already credited before this change stays credited.
 
 ## Install (one click)
 
@@ -44,7 +45,7 @@ Landing page: `index.html` in this repo (enable GitHub Pages: Settings -> Pages 
 Updates are automatic via @updateURL. Trial starts on first use.
 
 ## Disclosure
-Connects to api.badr-labs.com over HTTPS for signals. Sends your Torn ID, script version, and a random device token. Your Torn API key is kept in this browser, in Tampermonkey storage, and never leaves your browser for Market Edge: it is used only in your browser to call api.torn.com to fetch your own data (including reading your Torn ID), and is never sent to the Market Edge server. No messages or codes, ever: sending Xanax is the only action, credited automatically by your Torn ID. Holdings/cash/trades and your bank balance never leave your browser (bank lock state is computed locally; balance is never stored).
+Connects to api.badr-labs.com over HTTPS for signals. Sends your Torn ID, script version, and a random device token. Your Torn API key is kept in this browser, in Tampermonkey storage, and never leaves your browser for Market Edge: it is used only in your browser to call api.torn.com to fetch your own data (including reading your Torn ID), and is never sent to the Market Edge server. No messages or codes, ever: sending Xanax with the standalone word edge in the transfer note (case-insensitive) is the only action, credited automatically by your Torn ID. Holdings/cash/trades and your bank balance never leave your browser (bank lock state is computed locally; balance is never stored).
 
 © Bad-R [2733604]. All rights reserved. Proprietary - no redistribution without permission.
 
