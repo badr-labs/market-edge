@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary - all rights reserved; no redistribution without permission
-// @version      1.5.0
+// @version      1.5.2
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,9 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.5.0 - by Bad-R [2733604].
+ * Market Edge 1.5.2 - by Bad-R [2733604].
+ * Changelog: v1.5.2, 30 Dec 2026: Signals now split SELL and AVOID into their own sections and filter pills - SELL means you own it and it is good to sell, HOLD and AVOID mean do not touch. Sections order Buy, Sell, Hold, Avoid.
+ * Changelog: v1.5.1, 30 Dec 2026: removed the confusing Minimal Access notice from the API key guidance in Settings and first-run setup, so it no longer reads like a live error. The real error message still shows if a Minimal key is actually used.
  * Changelog: v1.5.0, 29 Dec 2026: Trades tab with total, unrealised and realised P/L (average cost, fees, win rate, full history as far as the Torn API returns, date-range picker, Open/Sold pages, CSV export); opt-in buy/sell and profit-milestone notifications with a test button; one-click Custom key creation with exactly the selections Market Edge calls (Limited still works for signals and open lots); faction balance, company funds and property vault auto-counted for affordability where permitted; smoother panel with no stutter.
  * Changelog: v1.4.12, 29 Dec 2026: fixed tapping a stock in TornPDA, it now opens that stock's panel.
  * Copyright (c) Bad-R [2733604]. All rights reserved. Proprietary;
@@ -112,7 +114,7 @@
   const gmMenu = (typeof GM !== 'undefined' && GM.registerMenuCommand) ? GM.registerMenuCommand.bind(GM)
     : (typeof GM_registerMenuCommand === 'function') ? GM_registerMenuCommand : null;
 
-  const VERSION = '1.5.0';
+  const VERSION = '1.5.2';
   // Torn only creates Custom keys from a developer-provided link.
   // Exact selections Market Edge calls: user profile (Torn ID),
   // user stocks (holdings/open lots), user money (cash, property
@@ -188,7 +190,7 @@
     tab: 'long',            // long | swing | day | next | all
     ignored: new Set(),     // acronyms skipped/muted locally (GM-persisted)
     sort: 'signal',         // signal | roi
-    sigFilter: '',          // '' = all signals; else BUY | HOLD | SELL/AVOID group (GM-persisted)
+    sigFilter: '',          // '' = all signals; else BUY | SELL | HOLD | AVOID group (GM-persisted)
     nextFilter: '',         // '' = all; else ready | wait | advise (GM-persisted, own key)
     query: '',
     banner: null,           // { kind: 'info'|'warn'|'error', text, action? }
@@ -1420,6 +1422,7 @@
     #tsa-panel .tsa-count.tsa-c-buy{color:#81c784;border-color:#2e5b31;background:#162416}
     #tsa-panel .tsa-count.tsa-c-sell{color:#ef9a9a;border-color:#5b2e2e;background:#241616}
     #tsa-panel .tsa-count.tsa-c-hold{color:#e8c97a;border-color:#5b4a2e;background:#242016}
+    #tsa-panel .tsa-count.tsa-c-avoid{color:#999;border-color:#383838;background:#1c1c1c}
     #tsa-panel .tsa-count.tsa-c-advise{color:#a5d6a7;border-color:#2e5b31;background:rgba(76,175,80,.14)}
     #tsa-panel button.tsa-count{cursor:pointer;font-family:inherit}
     #tsa-panel button.tsa-count:hover{filter:brightness(1.35)}
@@ -2476,7 +2479,7 @@
       '<p><b>Limited Access</b> - signals, your holdings, money/bank checks (incl. property vault and, for directors, company funds) and open lots in Trades. It cannot read your Torn log, so realised P/L history stays unavailable, and faction balance stays manual.</p>' +
       '<p><b>Custom Access (preferred)</b> - Torn only creates Custom keys from a tool-provided link, so use this button. It opens Torn with exactly user profile/stocks/money/log (Stocks incoming/outgoing log categories; Market Edge only requests stock buys/sells 5510/5511), torn stocks/bank, faction balance, company profile and sensitive data included. Property vault is already inside user money, so no property selection is needed. Your own faction balance then auto-counts if your faction grants API access (otherwise the manual fallback below is used, never both), and company funds auto-count only if you are the director. Torn shows the selections for you to confirm; then copy the new key back here. Realised P/L backfills as far back as the Torn API returns it, stored only in this browser.</p>' +
       customKeyButtonHtml() +
-      '<p><b>Minimal Access is too low</b> (Torn error 16: holdings/money cannot be read). For Limited, create a key in Torn: Settings -> API Keys -> Create New Key; for Custom, use the button above. Stored only in Tampermonkey GM storage on this browser; your key never leaves your browser for Market Edge and is never sent to the Market Edge server.</p>' +
+      '<p>For Limited, create a key in Torn: Settings -> API Keys -> Create New Key; for Custom, use the button above. Stored only in Tampermonkey GM storage on this browser; your key never leaves your browser for Market Edge and is never sent to the Market Edge server.</p>' +
       '<input type="password" data-tsa-settings-api-input placeholder="New Torn API key (Limited, or Custom with user log)" autocomplete="off">' +
       '<button type="button" data-tsa="save-api">Save / change key</button>' +
       '<button type="button" class="tsa-ghost" data-tsa="clear-api">Clear saved key</button>' +
@@ -2587,7 +2590,7 @@
         '<p><b>Enter your Torn API key.</b> Your Torn ID is grabbed automatically ' +
         'from it to start your 7-day free trial and track your subscription; ' +
         'it also lets the panel show what you own and rank next benefit blocks.</p>' +
-        '<p><b>Limited Access</b> covers signals, holdings and open lots, but not realised P/L history. <b>Custom Access</b> with the exact selections Market Edge needs also enables realised history as far back as the Torn API returns it, and is the preferred option for Trades. <b>Minimal Access is too low</b> (error 16). Torn only creates Custom keys from a tool-provided link, so use the button below: it pre-fills exactly the selections Market Edge needs for you to confirm in Torn, then copy the new key back here.</p>' +
+        '<p><b>Limited Access</b> covers signals, holdings and open lots, but not realised P/L history. <b>Custom Access</b> with the exact selections Market Edge needs also enables realised history as far back as the Torn API returns it, and is the preferred option for Trades. Torn only creates Custom keys from a tool-provided link, so use the button below: it pre-fills exactly the selections Market Edge needs for you to confirm in Torn, then copy the new key back here.</p>' +
         customKeyButtonHtml() +
         '<p>The key is stored only in Tampermonkey GM storage on this ' +
         'browser. Your key never leaves your browser for Market Edge: ' +
@@ -2817,7 +2820,7 @@
   }
 
   function signalRowsHtml() {
-    const order = { BUY: 0, 'BUY NEXT': 0, 'BUY NEXT · BANK FIRST': 0, HOLD: 1, AVOID: 2, SELL: 3, '-': 4 };
+    const order = { BUY: 0, 'BUY NEXT': 0, 'BUY NEXT · BANK FIRST': 0, SELL: 1, HOLD: 2, AVOID: 3, '-': 4 };
     const sigTab = state.tab === 'all' ? 'long' : state.tab;
     const rows = filteredRows().map(r => Object.assign(r, { sig: displaySignal(r.s, sigTab, r.info) }));
     const tie = (a, b) => {
@@ -2828,24 +2831,30 @@
     rows.sort((a, b) => state.sort === 'roi'
       ? (num(b.s.roi_year_pct) || -Infinity) - (num(a.s.roi_year_pct) || -Infinity)
       : ((order[a.sig] ?? 4) - (order[b.sig] ?? 4)) || tie(a, b));
-    // Signal-label filters: the three summary pills (BUY / HOLD /
-    // SELL/AVOID) plus ALL. Counts are over all rows in this
-    // tab/search, before the signal filter narrows the cards below.
-    // BUY covers every signal starting with BUY (incl. BUY NEXT);
-    // SELL/AVOID covers SELL and AVOID together.
-    const inGroup = (sig, group) => group === 'BUY' ? sig.startsWith('BUY')
-      : group === 'HOLD' ? sig === 'HOLD'
-      : sig === 'SELL' || sig === 'AVOID';
-    const groups = ['BUY', 'HOLD', 'SELL/AVOID'];
+    // Signal-label filters: four summary pills (BUY / SELL / HOLD /
+    // AVOID) plus ALL. SELL and AVOID are separate on purpose
+    // (TheDarkLord, 30 Dec 2026): SELL means you own it, sell them;
+    // HOLD / AVOID mean do not touch. displaySignal already only
+    // badges SELL when shares are owned and AVOID when not owned.
+    // Counts are over all rows in this tab/search, before the
+    // signal filter narrows the cards below. BUY covers every
+    // signal starting with BUY (incl. BUY NEXT).
+    const inGroup = (sig, group) => group === 'BUY' ? sig.startsWith('BUY') : sig === group;
+    const groups = ['BUY', 'SELL', 'HOLD', 'AVOID'];
     const counts = {};
     groups.forEach(g => { counts[g] = rows.filter(r => inGroup(r.sig, g)).length; });
-    const sigClass = g => g === 'BUY' ? 'tsa-c-buy' : g === 'HOLD' ? 'tsa-c-hold' : 'tsa-c-sell';
+    const sigClass = g => g === 'BUY' ? 'tsa-c-buy' : g === 'SELL' ? 'tsa-c-sell'
+      : g === 'HOLD' ? 'tsa-c-hold' : 'tsa-c-avoid';
+    const groupTitle = g => g === 'SELL' ? 'Show only SELL - stocks you own that are good to sell (click again to clear)'
+      : g === 'AVOID' ? 'Show only AVOID - do not buy / do not touch (click again to clear)'
+      : g === 'HOLD' ? 'Show only HOLD - do not touch (click again to clear)'
+      : 'Show only BUY (click again to clear)';
     let html = '<div class="tsa-summary">' +
       '<button type="button" class="tsa-count' + (!state.sigFilter ? ' tsa-filter-on' : '') +
         '" data-tsa-sigfilter="" title="Show all signals">ALL ' + rows.length + '</button>' +
       groups.map(g => '<button type="button" class="tsa-count ' + sigClass(g) +
         (state.sigFilter === g ? ' tsa-filter-on' : '') + '" data-tsa-sigfilter="' + esc(g) +
-        '" title="Show only ' + esc(g) + ' (click again to clear)">' + esc(g) + ' ' + counts[g] + '</button>').join('') +
+        '" title="' + esc(groupTitle(g)) + '">' + esc(g) + ' ' + counts[g] + '</button>').join('') +
       (state.ignored.size ? '<span class="tsa-count tsa-c-muted" data-tsa="settings" title="Manage muted stocks">Muted ' + state.ignored.size + ' ⚙</span>' : '') +
       '</div>';
     const shown = state.sigFilter ? rows.filter(r => inGroup(r.sig, state.sigFilter)) : rows;
@@ -2855,7 +2864,10 @@
         ? ' ' + state.ignored.size + ' muted stock(s) are hidden here - see the All tab or Settings (⚙).' : '') + '</div>';
     let lastGroup = null;
     for (const r of shown) {
-      const group = r.sig.startsWith('BUY') ? 'Buy' : r.sig === 'HOLD' ? 'Hold' : 'Sell / Avoid';
+      const group = r.sig.startsWith('BUY') ? 'Buy'
+        : r.sig === 'SELL' ? 'Sell - you own these, sell them'
+        : r.sig === 'HOLD' ? 'Hold - do not touch'
+        : r.sig === 'AVOID' ? 'Avoid - do not buy, do not touch' : 'Other';
       if (state.sort !== 'roi' && group !== lastGroup) { html += '<div class="tsa-group">' + group + '</div>'; lastGroup = group; }
       html += cardHtml(r.s, r.info, r.sig);
     }
@@ -3424,10 +3436,12 @@
       .map(a => String(a).trim().toUpperCase()).filter(Boolean));
     state.sort = (await gmGet(K.sort, 'signal')) || 'signal';
     state.sigFilter = String(await gmGet(K.sigFilter, '') || '');
-    // v1.2.0 stored exact signals; map them onto the three groups.
+    // Older builds stored exact signals or the merged SELL/AVOID
+    // group; SELL and AVOID are separate groups since v1.5.2, and
+    // the old merged filter maps to SELL (the actionable half).
     if (state.sigFilter.startsWith('BUY')) state.sigFilter = 'BUY';
-    else if (state.sigFilter === 'SELL' || state.sigFilter === 'AVOID') state.sigFilter = 'SELL/AVOID';
-    if (!['BUY', 'HOLD', 'SELL/AVOID'].includes(state.sigFilter)) state.sigFilter = '';
+    else if (state.sigFilter === 'SELL/AVOID') state.sigFilter = 'SELL';
+    if (!['BUY', 'SELL', 'HOLD', 'AVOID'].includes(state.sigFilter)) state.sigFilter = '';
     state.nextFilter = String(await gmGet(K.nextFilter, '') || '');
     if (!['ready', 'wait', 'advise'].includes(state.nextFilter)) state.nextFilter = '';
     state.bankMode = String(await gmGet(K.bankMode, '') || '');

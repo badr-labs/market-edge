@@ -2,6 +2,8 @@
 
 Server-fed Torn stock signals by **Bad-R [2733604]**.
 
+- v1.5.2, 30 Dec 2026: Signals now split SELL and AVOID into their own sections and filter pills - SELL means you own it and it is good to sell, HOLD and AVOID mean do not touch. Sections order Buy, Sell, Hold, Avoid
+- v1.5.1, 30 Dec 2026: removed the confusing Minimal Access notice from the API key guidance in Settings and first-run setup, so it no longer reads like a live error. The real error message still shows if a Minimal key is actually used
 - v1.5.0, 29 Dec 2026: Trades tab with total, unrealised and realised P/L (average cost, fees, win rate, full history as far as the Torn API returns, date-range picker, Open/Sold pages, CSV export); opt-in buy/sell and profit-milestone notifications with a test button; one-click Custom key creation with exactly the selections Market Edge calls (Limited still works for signals and open lots); faction balance, company funds and property vault auto-counted for affordability where permitted; smoother panel with no stutter
 - v1.4.12, 29 Dec 2026: fixed tapping a stock in TornPDA, it now opens that stock's panel
 - v1.4.9: API key no longer sent to the Market Edge server - session renewals send only Torn ID, script version and device token; key never leaves your browser for Market Edge
@@ -30,7 +32,7 @@ Server-fed Torn stock signals by **Bad-R [2733604]**.
 1. Install [Tampermonkey](https://www.tampermonkey.net/)
 2. **[Click here to install Market Edge](https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js)** - Tampermonkey opens an install page
 3. Click **Install**
-4. Open Torn -> City -> Stock Exchange, enter a **Limited Access** API key (Torn -> Settings -> API Keys), or use the panel's one-click **Create Custom key** button for the full Trades tab. Minimal is too low
+4. Open Torn -> City -> Stock Exchange, enter a **Limited Access** API key (Torn -> Settings -> API Keys), or use the panel's one-click **Create Custom key** button for the full Trades tab.
 
 ### Mobile - Torn PDA
 1. Copy: `https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js`
