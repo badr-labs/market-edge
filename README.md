@@ -45,7 +45,7 @@ Landing page: `index.html` in this repo (enable GitHub Pages: Settings -> Pages 
 Updates are automatic via @updateURL. Trial starts on first use.
 
 ## Disclosure
-Connects to api.badr-labs.com over HTTPS for signals. Sends your Torn ID, script version, and a random device token. Your Torn API key is kept in this browser, in Tampermonkey storage, and never leaves your browser for Market Edge: it is used only in your browser to call api.torn.com to fetch your own data (including reading your Torn ID), and is never sent to the Market Edge server. No messages or codes, ever: sending Xanax with the standalone word edge in the transfer note (case-insensitive) is the only action, credited automatically by your Torn ID. Holdings/cash/trades and your bank balance never leave your browser (bank lock state is computed locally; balance is never stored).
+Connects to api.badr-labs.com over HTTPS for signals. Sends your Torn ID, script version, and a random device token. Your Torn API key is kept in this browser, in Tampermonkey storage, and never leaves your browser for Market Edge: it is used only in your browser to call api.torn.com to fetch your own data (including reading your Torn ID), and is never sent to the Market Edge server. No codes: sending Xanax with the standalone word edge in the transfer note (case-insensitive) is the only action, credited automatically by your Torn ID. Holdings/cash/trades and your bank balance never leave your browser (bank lock state is computed locally; balance is never stored).
 
 © Bad-R [2733604]. All rights reserved. Proprietary - no redistribution without permission.
 
