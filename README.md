@@ -2,6 +2,7 @@
 
 Server-fed Torn stock signals by **Bad-R [2733604]**.
 
+- v1.5.4, 31 Dec 2026: Fixed contradictory zone labels (thanks TheDarkLord for spotting TCP) - a Swing/Day dip above the sell zone no longer shows as BUY, SELL/AVOID cards never say in buy zone, high-ROI buys near the year high say ROI buy zone, and passive first blocks say first-block zone
 - v1.5.3, 30 Dec 2026: Payment instructions now say to put the standalone word edge in the Xanax transfer note (case-insensitive, so edge, EDGE and Market Edge all count) - Xanax sent without it will not credit. Install and open Market Edge before sending so your Torn ID is known
 - v1.5.2, 30 Dec 2026: Signals now split SELL and AVOID into their own sections and filter pills - SELL means you own it and it is good to sell, HOLD and AVOID mean do not touch. Sections order Buy, Sell, Hold, Avoid
 - v1.5.1, 30 Dec 2026: removed the confusing Minimal Access notice from the API key guidance in Settings and first-run setup, so it no longer reads like a live error. The real error message still shows if a Minimal key is actually used

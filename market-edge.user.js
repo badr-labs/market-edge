@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary - all rights reserved; no redistribution without permission
-// @version      1.5.3
+// @version      1.5.4
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,8 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.5.3 - by Bad-R [2733604].
+ * Market Edge 1.5.4 - by Bad-R [2733604].
+ * Changelog: v1.5.4, 31 Dec 2026: Fixed contradictory zone labels (thanks TheDarkLord for spotting TCP) - a Swing/Day dip above the sell zone no longer shows as BUY, SELL/AVOID cards never say in buy zone, high-ROI buys near the year high say ROI buy zone, and passive first blocks say first-block zone.
  * Changelog: v1.5.3, 30 Dec 2026: Payment instructions now say to put the standalone word edge in the Xanax transfer note (case-insensitive, so edge, EDGE and Market Edge all count) - Xanax sent without it will not credit. Install and open Market Edge before sending so your Torn ID is known.
  * Changelog: v1.5.2, 30 Dec 2026: Signals now split SELL and AVOID into their own sections and filter pills - SELL means you own it and it is good to sell, HOLD and AVOID mean do not touch. Sections order Buy, Sell, Hold, Avoid.
  * Changelog: v1.5.1, 30 Dec 2026: removed the confusing Minimal Access notice from the API key guidance in Settings and first-run setup, so it no longer reads like a live error. The real error message still shows if a Minimal key is actually used.
@@ -2701,19 +2702,43 @@
     return rows;
   }
 
-  // One zone label only - never "buy zone" and "above sell zone" together.
-  // Price position wins over the fundamental ROI zone: a stretched stock
-  // is labelled stretched even when its ROI still clears the threshold.
-  function zoneTag(s, sig) {
+  // One zone label only, and it must agree with the badge (v1.5.4, TCP):
+  // SELL/AVOID never say "in buy zone", BUY never masks "above sell
+  // zone", a high-ROI buy near the year high is an "ROI buy zone" (not
+  // a cheap price), and a passive first block is a "first-block zone".
+  // Cross-horizon cards name both horizons instead of contradicting.
+  function zoneTag(s, sig, info) {
     const flags = Array.isArray(s.flags) ? s.flags : [];
     const p365 = s.pct ? num(s.pct.p365) : null;
+    const aboveSell = flags.includes('above_sell_zone');
+    const inBuy = flags.includes('in_buy_zone');
+    const roiBuy = flags.includes('roi_buy_zone') ||
+      (aboveSell && num(s.roi_year_pct) != null && num(s.roi_year_pct) >= 15);
     if (flags.includes('insufficient_history')) return '<span class="tsa-tag">building history</span>';
     if (flags.includes('stretched') || (p365 != null && p365 > 80))
       return '<span class="tsa-tag tsa-zone-sell">stretched · p365 ' + Math.round(p365) + '</span>';
-    if (sig === 'BUY' || sig.startsWith('BUY NEXT') || flags.includes('in_buy_zone'))
+    if (sig === 'SELL' || sig === 'AVOID') {
+      if (aboveSell) return '<span class="tsa-tag tsa-zone-sell">above sell zone</span>';
+      if (inBuy) return '<span class="tsa-tag">year cheap · 30d extended</span>';
+      return '<span class="tsa-tag tsa-zone-sell">30d extended</span>';
+    }
+    if (sig === 'BUY' || sig.startsWith('BUY NEXT')) {
+      if (aboveSell && roiBuy && state.tab !== 'swing' && state.tab !== 'day')
+        return '<span class="tsa-tag tsa-zone-buy">ROI buy zone · year high</span>';
+      if (aboveSell)
+        return '<span class="tsa-tag tsa-zone-sell">30d dip · above sell zone</span>';
+      if (isPassive(s) && info && info.owned < 1)
+        return '<span class="tsa-tag tsa-zone-buy">first-block zone</span>';
       return '<span class="tsa-tag tsa-zone-buy">in buy zone</span>';
-    if (sig === 'SELL' || sig === 'AVOID' || flags.includes('above_sell_zone'))
-      return '<span class="tsa-tag tsa-zone-sell">above sell zone</span>';
+    }
+    // HOLD: passive first block in its zone is useful, owned passive
+    // is hold/do-not-touch so no buy-zone label at all.
+    if (isPassive(s) && info && info.owned >= 1)
+      return aboveSell ? '<span class="tsa-tag tsa-zone-sell">above sell zone</span>' : '';
+    if (inBuy && isPassive(s))
+      return '<span class="tsa-tag tsa-zone-buy">first-block zone</span>';
+    if (inBuy) return '<span class="tsa-tag tsa-zone-buy">in buy zone</span>';
+    if (aboveSell) return '<span class="tsa-tag tsa-zone-sell">above sell zone</span>';
     return '';
   }
 
@@ -2723,9 +2748,14 @@
     const roi = num(s.roi_year_pct);
     const flags = Array.isArray(s.flags) ? s.flags : [];
     if (state.tab === 'swing') {
-      if (sig === 'BUY') return 'Swing dip: ' + Math.round(p30) + 'th pct of 30d - buy the dip toward sell@.';
+      if (sig === 'BUY') return 'Swing dip: ' + Math.round(p30) + 'th pct of 30d - buy the dip' +
+        (num(s.sell_at) != null ? ' toward sell@.' : ' (sell@ already passed - no year headroom).');
       if (sig === 'SELL' || sig === 'AVOID') return 'Extended: ' + Math.round(p30) + 'th pct of 30d - ' + (info.shares > 0 ? 'take profit / trim.' : 'do not chase.');
-      return 'Mid-range: ' + Math.round(p30) + 'th pct of 30d, ' + Math.round(p90) + 'th of 90d - wait for a dip to buy@.';
+      if (flags.includes('above_sell_zone'))
+        return 'Mid-range: ' + Math.round(p30) + 'th pct of 30d, but above the year sell zone - wait for a dip' +
+          (num(s.buy_at) != null ? ' toward buy@.' : '.');
+      return 'Mid-range: ' + Math.round(p30) + 'th pct of 30d, ' + Math.round(p90) + 'th of 90d - ' +
+        (num(s.buy_at) != null ? 'wait for a dip to buy@.' : 'already at the buy@ level, wait for a setup.');
     }
     if (state.tab === 'day') {
       if (sig === 'BUY') return 'Day setup: deep 30d dip (' + Math.round(p30) + 'th pct) with enough volatility - sell fee is 0.1% (buying has no fee).';
@@ -2790,7 +2820,10 @@
     const stretched = flags.includes('stretched') || (num(pct.p365) != null && num(pct.p365) > 80);
     const buyTag = insufficient ? '<span class="tsa-tag">buy@ -</span>'
       : num(s.buy_at) != null ? '<span class="tsa-tag tsa-good">buy@ $' + fmtPrice(s.buy_at) + '</span>'
-      : stretched ? '<span class="tsa-tag">buy@ on dip</span>'
+      : isPassive(s) && info.owned >= 1 ? '<span class="tsa-tag">first block held</span>'
+      : stretched || (flags.includes('above_sell_zone') && !flags.includes('roi_buy_zone') &&
+          !(num(s.roi_year_pct) != null && num(s.roi_year_pct) >= 15))
+        ? '<span class="tsa-tag">buy@ on dip</span>'
       : '<span class="tsa-tag tsa-good">buy@ now</span>';
     const sellTag = insufficient ? '<span class="tsa-tag">sell@ -</span>'
       : num(s.sell_at) != null ? '<span class="tsa-tag">sell@ $' + fmtPrice(s.sell_at) + '</span>'
@@ -2816,7 +2849,7 @@
       '<div class="tsa-reason">' + esc(reason) + '</div>' + lotSummaryHtml(info) + progressHtml(info) +
       '<div class="tsa-tags">' +
       (info.roi != null ? '<span class="tsa-tag" title="Per payout period first, annualised second; share price $' + fmtPrice(info.price) + '">ROI ' + (info.next && info.next.roiPeriod != null ? fmtRoi(info.next.roiPeriod) + '/' + (info.next.freqDays || '?') + 'd · ' : '') + fmtRoi(info.roi) + '/yr' + (hasOwnValuation(s) ? ' (yours)' : '') + '</span>' : '<span class="tsa-tag">passive</span>') +
-      '<span class="tsa-tag">p ' + pctText + '</span>' + buyTag + sellTag + zoneTag(s, sig) +
+      '<span class="tsa-tag">p ' + pctText + '</span>' + buyTag + sellTag + zoneTag(s, sig, info) +
       (info.lots && info.lots.length>1 ? '<span class="tsa-tag tsa-lotwarn" title="Merging lots blends cost basis and loses lot-level sell flexibility">'+info.lots.length+' lots - merging blends cost, loses lot sell choice</span>' : '') +
       (estimate ? '<span class="tsa-tag tsa-estimate" title="' + esc(s.benefit_note || 'Estimated benefit - real value depends on your level/stats.') + '">⚠ estimate ROI</span>' : '') +
       '</div></div></div>';
