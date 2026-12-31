@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary - all rights reserved; no redistribution without permission
-// @version      1.5.4
+// @version      1.5.5
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,8 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.5.4 - by Bad-R [2733604].
+ * Market Edge 1.5.5 - by Bad-R [2733604].
+ * Changelog: v1.5.5, 31 Dec 2026: Reason text fixes - a Day dip blocked by the sell zone now says so instead of blaming noise, and a Swing buy with no sell@ yet (still building year history) no longer claims sell@ already passed.
  * Changelog: v1.5.4, 31 Dec 2026: Fixed contradictory zone labels (thanks TheDarkLord for spotting TCP) - a Swing/Day dip above the sell zone no longer shows as BUY, SELL/AVOID cards never say in buy zone, high-ROI buys near the year high say ROI buy zone, and passive first blocks say first-block zone.
  * Changelog: v1.5.3, 30 Dec 2026: Payment instructions now say to put the standalone word edge in the Xanax transfer note (case-insensitive, so edge, EDGE and Market Edge all count) - Xanax sent without it will not credit. Install and open Market Edge before sending so your Torn ID is known.
  * Changelog: v1.5.2, 30 Dec 2026: Signals now split SELL and AVOID into their own sections and filter pills - SELL means you own it and it is good to sell, HOLD and AVOID mean do not touch. Sections order Buy, Sell, Hold, Avoid.
@@ -2749,7 +2750,10 @@
     const flags = Array.isArray(s.flags) ? s.flags : [];
     if (state.tab === 'swing') {
       if (sig === 'BUY') return 'Swing dip: ' + Math.round(p30) + 'th pct of 30d - buy the dip' +
-        (num(s.sell_at) != null ? ' toward sell@.' : ' (sell@ already passed - no year headroom).');
+        (num(s.sell_at) != null ? ' toward sell@.'
+          : flags.includes('above_sell_zone') ? ' (sell@ already passed - no year headroom).'
+          : flags.includes('insufficient_history') ? ' (still building year history - no sell@ yet).'
+          : '.');
       if (sig === 'SELL' || sig === 'AVOID') return 'Extended: ' + Math.round(p30) + 'th pct of 30d - ' + (info.shares > 0 ? 'take profit / trim.' : 'do not chase.');
       if (flags.includes('above_sell_zone'))
         return 'Mid-range: ' + Math.round(p30) + 'th pct of 30d, but above the year sell zone - wait for a dip' +
@@ -2760,6 +2764,8 @@
     if (state.tab === 'day') {
       if (sig === 'BUY') return 'Day setup: deep 30d dip (' + Math.round(p30) + 'th pct) with enough volatility - sell fee is 0.1% (buying has no fee).';
       if (sig === 'SELL' || sig === 'AVOID') return 'Day exit: ' + Math.round(p30) + 'th pct of 30d - ' + (info.shares > 0 ? 'sell into strength.' : 'do not chase today.');
+      if (flags.includes('above_sell_zone') && p30 != null && p30 <= 10)
+        return 'No day trade: deep 30d dip (' + Math.round(p30) + 'th pct), but above the year sell zone - sell@ already passed, no year headroom.';
       return 'No day trade: ' + Math.round(p30) + 'th pct of 30d - noise does not beat the fee.';
     }
     // long: server why, cleaned of contradictory zone wording
