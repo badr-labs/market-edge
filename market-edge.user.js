@@ -4,7 +4,7 @@
 // @author       Bad-R [2733604]
 // @copyright    Copyright (c) Bad-R [2733604]. All rights reserved.
 // @license      Proprietary - all rights reserved; no redistribution without permission
-// @version      1.5.5
+// @version      1.5.6
 // @updateURL    https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @downloadURL  https://raw.githubusercontent.com/badr-labs/market-edge/main/market-edge.user.js
 // @description  Server-fed stock signals with local holdings personalization. Read-only; never trades.
@@ -22,7 +22,8 @@
 // @run-at       document-idle
 // ==/UserScript==
 /*
- * Market Edge 1.5.5 - by Bad-R [2733604].
+ * Market Edge 1.5.6 - by Bad-R [2733604].
+ * Changelog: v1.5.6, 31 Dec 2026: Renewal reminders - a friendly heads-up banner when your paid time is within 3 days of running out, again on the last day, with a Remind me later snooze; topping up stacks on top of the time you have left, nothing wasted. If you already turned notifications on, you also get one browser notification per reminder. Trial ending warning turns amber on its last day. Bad-R [2733604] now links to the profile wherever you are told to send Xanax.
  * Changelog: v1.5.5, 31 Dec 2026: Reason text fixes - a Day dip blocked by the sell zone now says so instead of blaming noise, and a Swing buy with no sell@ yet (still building year history) no longer claims sell@ already passed.
  * Changelog: v1.5.4, 31 Dec 2026: Fixed contradictory zone labels (thanks TheDarkLord for spotting TCP) - a Swing/Day dip above the sell zone no longer shows as BUY, SELL/AVOID cards never say in buy zone, high-ROI buys near the year high say ROI buy zone, and passive first blocks say first-block zone.
  * Changelog: v1.5.3, 30 Dec 2026: Payment instructions now say to put the standalone word edge in the Xanax transfer note (case-insensitive, so edge, EDGE and Market Edge all count) - Xanax sent without it will not credit. Install and open Market Edge before sending so your Torn ID is known.
@@ -83,8 +84,9 @@
  * covers every selection Market Edge calls, so no broader key is
  * needed; realised history backfills locally as far as the Torn
  * API returns it. Optional notifications are opt-in, fire only
- * on a signal change while this tab is visible, and are based on
- * API/server signals, never background page scraping.
+ * on a signal change or a subscription renewal reminder while this
+ * tab is visible, and are based on API/server signals, never
+ * background page scraping.
  * Signals are advice, not automated actions; the script never buys or
  * sells for you and performs no automated trades.
  *
@@ -159,6 +161,7 @@
     ignored: 'tsa_srv_ignored_stocks',
     uid: 'tsa_srv_torn_id',
     subscription: 'tsa_srv_subscription',
+    renewNotice: 'tsa_srv_renew_notice', // renewal banner snooze + notified level, keyed by expires_at; local only
     pos: 'tsa_srv_panel_pos',
     device: 'tsa_srv_device_token',
     bankFull: 'tsa_srv_bank_full', // legacy manual toggle (migrated to bankMode)
@@ -211,6 +214,7 @@
     supersededStreak: 0,    // consecutive refreshes hit by session_superseded
     deadKey: null,          // {fp, code, at} of a key that must not be used again
     subscription: null,     // {status:trial|active|unlimited|expired, unlimited, expires_at, days_per_xanax, payee}
+    renewNotice: null,      // {expires_at, level, snooze_until, notified_level} renewal reminder state; local only
     locked: false,          // expired: payment instructions only, no signals
     bankMode: 'auto',       // auto | locked | unlocked (manual overrides)
     bankLocked: null,       // true = active investment, no new money can go in; null = unknown
@@ -1422,6 +1426,11 @@
     #tsa-panel .tsa-banner.tsa-warn{background:#2e2410;color:#e8c97a}
     #tsa-panel .tsa-banner.tsa-error{background:#331818;color:#f0a3a3}
     #tsa-panel .tsa-banner button{margin-left:6px;background:#2a2a2a;border:1px solid #444;border-radius:4px;color:#eee;cursor:pointer;font-size:10px;padding:2px 7px}
+    #tsa-panel .tsa-banner a,#tsa-panel .tsa-setup a{color:inherit;font-weight:700;text-decoration:underline}
+    #tsa-panel .tsa-renew-actions{display:block;margin-top:6px}
+    #tsa-panel .tsa-banner .tsa-renew-actions button{margin:0 6px 0 0;padding:3px 9px}
+    #tsa-panel .tsa-renew-dot{display:none;flex:none;width:8px;height:8px;border-radius:50%;background:#e8c97a}
+    #tsa-panel.tsa-min.tsa-renew-warn .tsa-renew-dot{display:inline-block}
     #tsa-panel .tsa-summary{display:flex;gap:5px;padding:6px 8px;border-bottom:1px solid #262626;background:#141414;flex-wrap:wrap}
     #tsa-panel .tsa-count{font-size:9.5px;font-weight:700;padding:2px 7px;border-radius:9px;border:1px solid #333;color:#aaa}
     #tsa-panel .tsa-count.tsa-c-buy{color:#81c784;border-color:#2e5b31;background:#162416}
@@ -1749,6 +1758,7 @@
       panel.id = 'tsa-panel';
       panel.innerHTML =
         '<div class="tsa-head"><span class="tsa-title">Market Edge</span>' +
+        '<span class="tsa-renew-dot" title="Your Market Edge time is running out soon - open the panel for details"></span>' +
         '<button type="button" data-tsa="help" title="How to use Market Edge">?</button>' +
         '<button type="button" data-tsa="settings" title="Settings - valuations, bank, skipped/muted stocks">⚙</button>' +
         '<button type="button" data-tsa="refresh" title="Refresh now (forces fresh signals, holdings and live prices)">↻</button>' +
@@ -1838,6 +1848,10 @@
     if (act === 'min') {
       panel.classList.toggle('tsa-min');
       btn.textContent = panel.classList.contains('tsa-min') ? '+' : '-';
+    } else if (act === 'renew-snooze') {
+      const next = renewDismiss(state.subscription, state.renewNotice, Date.now());
+      if (next) { state.renewNotice = next; await gmSet(K.renewNotice, JSON.stringify(next)); }
+      render();
     } else if (act === 'refresh') {
       refresh(true);
     } else if (act === 'save-api') {
@@ -1848,6 +1862,7 @@
       await gmSet(K.apiSkipped, '');
       await gmSet(K.session, ''); await gmSet(K.uid, '');
       await gmSet(K.deadKey, ''); state.deadKey = null; // a new key gets its own chance
+      state.renewNotice = null; await gmSet(K.renewNotice, ''); // a different account starts with fresh reminders
       state.setup = null; state.banner = null; state.locked = false;
       render();
       state.lastAttemptAt = 0; resetRetryState(); refresh(true);
@@ -1862,6 +1877,7 @@
     } else if (act === 'clear-api') {
       await gmSet(K.apiKey, ''); await gmSet(K.apiSkipped, ''); await gmSet(K.session, ''); await gmSet(K.uid, '');
       await gmSet(K.deadKey, ''); state.deadKey = null;
+      state.renewNotice = null; await gmSet(K.renewNotice, '');
       state.holdings = {}; state.livePrices = {}; state.livePricesAt = 0;
       state.tradeEvents = []; state.manualCosts = {}; state.tradesStatus = ''; state.tradesAt = 0; state.tradeHistoryComplete = false; state.tradeHistoryCursor = null; state.tradesProgress = ''; await gmSet(K.tradeCache, '');
       state.bankLocked = null; state.bankUntil = null; state.bankLockedRate = null; state.bankFactor = null; state.bankBestBase = null; state.bankCheckedAt = 0; state.bankRatesCheckedAt = 0; state.holdingsCheckedAt = 0; state.cash = null; state.vault = null; state.moneyCheckedAt = 0; state.factionAuto = null; state.factionAutoStatus = ''; state.companyAuto = null; state.companyAutoStatus = ''; state.autoFundsCheckedAt = 0; await gmSet(K.bankDetected, ''); await gmSet(K.cacheHoldings, ''); state.setup = null;
@@ -1874,7 +1890,7 @@
         if (perm !== 'granted') { state.banner = { kind: 'warn', text: 'Notification permission was not granted, so notifications stay off.' }; render(); return; }
         state.notify = true; state.notifySeen = null; // seed silently, no spam for current signals
         await gmSet(K.notify, '1'); await checkNotifications();
-        state.banner = { kind: 'info', text: 'Notifications on: one alert when a stock newly enters a buy window or an owned block becomes good to sell, while this tab is visible.' };
+        state.banner = { kind: 'info', text: 'Notifications on: one alert when a stock newly enters a buy window or an owned block becomes good to sell, plus a renewal reminder when your Market Edge time is nearly out, while this tab is visible.' };
       } else {
         state.notify = false; await gmSet(K.notify, '');
         state.banner = { kind: 'info', text: 'Notifications off.' };
@@ -1886,7 +1902,7 @@
       if (perm === 'default') { try { perm = await Notification.requestPermission(); } catch (e) {} }
       if (perm !== 'granted') { state.banner = { kind: 'warn', text: 'Notification permission is ' + perm + ' in this browser, so the test could not be sent. Allow notifications for torn.com in your browser settings, then test again.' }; render(); return; }
       try {
-        new Notification('Market Edge test', { body: 'Notifications work. Real alerts fire when a stock newly enters a buy window, an owned block becomes good to sell, or a lot crosses a +1% profit milestone.', tag: 'market-edge-test' });
+        new Notification('Market Edge test', { body: 'Notifications work. Real alerts fire when a stock newly enters a buy window, an owned block becomes good to sell, a lot crosses a +1% profit milestone, or your Market Edge time is nearly out.', tag: 'market-edge-test' });
         state.banner = { kind: 'info', text: 'Test notification sent - check your browser notifications. If nothing appeared, check your OS/browser notification settings for this browser.' };
       } catch (e) { state.banner = { kind: 'warn', text: 'The browser refused the test notification: ' + (e && e.message ? e.message : e) }; }
       render();
@@ -2010,9 +2026,10 @@
   function notifySettingsHtml() {
     const supported = typeof Notification !== 'undefined';
     const perm = supported ? Notification.permission : 'unsupported';
-    return '<p><b>Buy / sell notifications</b> - opt-in. One browser ' +
+    return '<p><b>Notifications</b> - opt-in. One browser ' +
       'notification when a stock newly enters a buy window (Long/Swing/Day) ' +
-      'or an owned block becomes good to sell, plus each +1% profit milestone on an open lot. Checked only while this ' +
+      'or an owned block becomes good to sell, plus each +1% profit milestone on an open lot, ' +
+      'and a renewal reminder when your Market Edge time is within 3 days of running out (again on the last day). Checked only while this ' +
       'tab is visible, from API/server signals, never background scraping. ' +
       'Muted stocks never notify. ' +
       (!supported ? 'Not supported in this browser/app (TornPDA may not support it).'
@@ -2046,7 +2063,12 @@
     return out;
   }
   async function checkNotifications() {
-    if (!state.notify || !state.payload || document.hidden) return;
+    if (document.hidden) return;
+    // Renewal reminder rides the same visible-tab hook. It only
+    // ever fires for players who already opted in with permission
+    // granted; it never asks for permission itself.
+    try { await checkRenewalNotification(); } catch (e) {}
+    if (!state.notify || !state.payload) return;
     const active = activeNotifySignals();
     if (!state.notifySeen) { // first enable / first run: seed, never spam
       state.notifySeen = new Set(active.keys());
@@ -2388,9 +2410,166 @@
   }
 
   // ---------- render ----------
+  // [renewal-logic-start]
+  // Renewal reminders (v1.5.6): paid time within 3 days gets a
+  // heads-up banner at panel top, again stronger on the last day;
+  // the trial banner turns warn on its last day. Topping up stacks
+  // on the time left, so early is never wasted. Snooze and the
+  // once-per-level browser notification are keyed by expires_at,
+  // so a renewal (new expires_at) resets both. Unlimited never
+  // reminds. Pure helpers here are unit-tested by extracting this
+  // block; keep them free of panel/DOM references.
   function isUnlimited(sub) {
     return !!sub && (sub.unlimited === true || sub.status === 'unlimited');
   }
+  const RENEW_DAY_MS = 86400000;
+  function renewExpiryRaw(sub) {
+    if (!sub) return null;
+    return sub.expires_at ||
+      (sub.status === 'trial' ? sub.trial_expires_at : sub.subscription_expires_at) ||
+      sub.trial_expires_at || sub.subscription_expires_at || null;
+  }
+  function renewExpiryKey(sub) {
+    const raw = renewExpiryRaw(sub);
+    return raw == null ? '' : String(raw);
+  }
+  function renewExpiryMs(sub) {
+    const raw = renewExpiryRaw(sub);
+    if (raw == null) return NaN;
+    if (typeof raw === 'number') return raw > 1e12 ? raw : raw * 1000;
+    return Date.parse(raw);
+  }
+  // '3d' | '1d' | 'trial-1d' | null. Null covers long runway,
+  // unlimited, expired (the locked panel takes over) and no sub.
+  function renewLevel(sub, nowMs) {
+    if (!sub || !sub.active || isUnlimited(sub)) return null;
+    const exp = renewExpiryMs(sub);
+    if (!isFinite(exp)) return null;
+    const ms = exp - (nowMs == null ? Date.now() : nowMs);
+    if (ms <= 0) return null;
+    if (sub.status === 'trial') return ms <= RENEW_DAY_MS ? 'trial-1d' : null;
+    if (ms <= RENEW_DAY_MS) return '1d';
+    if (ms <= 3 * RENEW_DAY_MS) return '3d';
+    return null;
+  }
+  function renewStoredFor(sub, stored) {
+    return (stored && typeof stored === 'object' &&
+      stored.expires_at === renewExpiryKey(sub)) ? stored : null;
+  }
+  function renewBannerVisible(sub, stored, nowMs) {
+    const now = nowMs == null ? Date.now() : nowMs;
+    if (!renewLevel(sub, now)) return false;
+    const mine = renewStoredFor(sub, stored);
+    return !(mine && Number(mine.snooze_until) > now);
+  }
+  // Dismissing the 3-day heads-up snoozes until the last day;
+  // dismissing a last-day reminder snoozes 12 hours.
+  function renewSnoozeUntil(level, expiresMs, nowMs) {
+    return level === '3d' ? expiresMs - RENEW_DAY_MS : nowMs + 12 * 3600000;
+  }
+  function renewDismiss(sub, stored, nowMs) {
+    const now = nowMs == null ? Date.now() : nowMs;
+    const level = renewLevel(sub, now);
+    if (!level) return null;
+    const mine = renewStoredFor(sub, stored);
+    return {
+      expires_at: renewExpiryKey(sub),
+      level: level,
+      snooze_until: renewSnoozeUntil(level, renewExpiryMs(sub), now),
+      notified_level: mine ? (mine.notified_level || null) : null,
+    };
+  }
+  const RENEW_RANK = { '3d': 1, '1d': 2, 'trial-1d': 2 };
+  // Browser notification only for players who already opted in
+  // with permission granted, visible tab only, once per level per
+  // expiry. A snoozed banner stays quiet until the next level.
+  function renewShouldNotify(sub, stored, nowMs, opts) {
+    const now = nowMs == null ? Date.now() : nowMs;
+    const o = opts || {};
+    if (!o.notify || o.permission !== 'granted' || o.hidden) return null;
+    const level = renewLevel(sub, now);
+    if (!level) return null;
+    const mine = renewStoredFor(sub, stored);
+    if (mine && Number(mine.snooze_until) > now) return null;
+    const done = mine ? RENEW_RANK[mine.notified_level] || 0 : 0;
+    return RENEW_RANK[level] > done ? level : null;
+  }
+  function renewDurationText(ms) {
+    if (ms >= RENEW_DAY_MS) {
+      const d = Math.floor(ms / RENEW_DAY_MS);
+      const h = Math.floor(ms % RENEW_DAY_MS / 3600000);
+      const days = d + (d === 1 ? ' day' : ' days');
+      return h ? days + ', ' + h + (h === 1 ? ' hour' : ' hours') : days;
+    }
+    const h = Math.floor(ms / 3600000);
+    if (h >= 1) return h + (h === 1 ? ' hour' : ' hours');
+    const m = Math.max(1, Math.ceil(ms / 60000));
+    return m + (m === 1 ? ' minute' : ' minutes');
+  }
+  function payeeLinkHtml(payee) {
+    return '<a href="https://www.torn.com/profiles.php?XID=' + esc(payee.id) +
+      '" target="_blank" rel="noopener noreferrer">' +
+      esc(payee.name) + ' [' + esc(payee.id) + ']</a>';
+  }
+  // One copy source for banner (payee as profile link, edge bold)
+  // and browser notification (plain text). Short, warm, no wall:
+  // the explicit no-credit wording lives in Settings and the
+  // expired panel, where there is room for it.
+  function renewText(sub, level, nowMs, payeeHtml, edgeHtml) {
+    const now = nowMs == null ? Date.now() : nowMs;
+    const left = renewDurationText(Math.max(0, renewExpiryMs(sub) - now));
+    const days = Number(sub && sub.days_per_xanax) > 0 ? Number(sub.days_per_xanax) : 10;
+    if (level === 'trial-1d') {
+      return 'Your free trial ends in ' + left + '. Like what it shows you? ' +
+        'Keep it going - 1 Xanax = ' + days + ' days, send to ' + payeeHtml +
+        ' with ' + edgeHtml + ' in the note and it credits automatically.';
+    }
+    if (level === '1d') {
+      return 'Last day - your Market Edge time ends in ' + left +
+        ' and the signals lock after that. Top up now and the new days ' +
+        'stack on top. 1 Xanax = ' + days + ' days, send to ' + payeeHtml +
+        ' with ' + edgeHtml + ' in the note so it credits automatically.';
+    }
+    return 'Heads up - your Market Edge time runs out in ' + left +
+      '. Top up now and the new days stack on top, nothing wasted. ' +
+      '1 Xanax = ' + days + ' days. Send it to ' + payeeHtml +
+      ' with the word ' + edgeHtml + ' in the transfer note - that word ' +
+      'is how it credits automatically, so do not forget it.';
+  }
+  function renewActionsHtml() {
+    return '<span class="tsa-renew-actions">' +
+      '<button type="button" data-tsa="renew-snooze">Remind me later</button>' +
+      '<button type="button" data-tsa="refresh">I renewed - check again</button></span>';
+  }
+  // Never requests permission: opt-in + granted only, checked by
+  // renewShouldNotify. No Notification API (TornPDA) = banner only.
+  async function checkRenewalNotification() {
+    const sub = state.subscription;
+    if (!sub) return;
+    const now = Date.now();
+    const level = renewShouldNotify(sub, state.renewNotice, now, {
+      notify: state.notify,
+      permission: typeof Notification === 'undefined' ? 'unsupported' : Notification.permission,
+      hidden: typeof document !== 'undefined' && document.hidden,
+    });
+    if (!level) return;
+    const payee = sub.payee || { name: 'Bad-R', id: 2733604 };
+    try {
+      new Notification('Market Edge', {
+        body: renewText(sub, level, now, String(payee.name) + ' [' + payee.id + ']', 'edge'),
+        tag: 'market-edge-renewal',
+      });
+    } catch (e) { /* refused here; banner still shows, do not retry-spam */ }
+    const mine = renewStoredFor(sub, state.renewNotice) || {};
+    state.renewNotice = {
+      expires_at: renewExpiryKey(sub),
+      level: mine.level || level,
+      snooze_until: Number(mine.snooze_until) || 0,
+      notified_level: level,
+    };
+    await gmSet(K.renewNotice, JSON.stringify(state.renewNotice));
+  }
+  // [renewal-logic-end]
   function subCountdown() {
     const sub = state.subscription;
     if (isUnlimited(sub)) return 'unlimited';
@@ -2409,19 +2588,32 @@
     if (state.locked || !sub.active) {
       return '<div class="tsa-setup"><p><b>Your subscription has expired.</b></p>' +
         '<p>You can extend it for ' + esc(price) + '.</p>' +
-        '<p>Send Xanax directly to <b>' + esc(payee.name) + ' [' + esc(payee.id) + ']</b>. ' +
+        '<p>Send Xanax directly to <b>' + payeeLinkHtml(payee) + '</b>. ' +
         'Process is automated and treated within a minute. You can send in bulk. ' +
         "Don't use trade or parcels! Put the standalone word <b>edge</b> in the transfer note (case-insensitive - edge, EDGE or Market Edge all count). Xanax sent without it will not credit, and cannot be credited after the fact. Already sent without it? Send again with edge in the note and it will credit normally. Xanax already credited before this change stays credited.</p>" +
         '<button type="button" data-tsa="refresh">I sent it - check again</button></div>';
     }
     if (isUnlimited(sub)) return ''; // lifetime: footer chip only
+    const level = renewLevel(sub);
     if (sub.status === 'trial') {
+      if (level === 'trial-1d') {
+        // Last trial day: warn banner, snoozable like paid reminders.
+        if (!renewBannerVisible(sub, state.renewNotice)) return '';
+        return '<div class="tsa-banner tsa-warn">' +
+          renewText(sub, level, Date.now(), payeeLinkHtml(payee), '<b>edge</b>') +
+          renewActionsHtml() + '</div>';
+      }
       return '<div class="tsa-banner tsa-info">Free trial: expires in ' +
         esc(subCountdown()) + '. Extend for ' + esc(price) +
-        ' - send Xanax directly to ' + esc(payee.name) + ' [' + esc(payee.id) +
-        '] (automated, bulk OK, no trade/parcels - put the standalone word edge in the transfer note, case-insensitive; without it, no credit; already sent without it, send again with edge in the note and it will credit normally; Xanax already credited before this change stays credited).</div>';
+        ' - send Xanax directly to ' + payeeLinkHtml(payee) +
+        ' (automated, bulk OK, no trade/parcels - put the standalone word edge in the transfer note, case-insensitive; without it, no credit; already sent without it, send again with edge in the note and it will credit normally; Xanax already credited before this change stays credited).</div>';
     }
-    return ''; // paid/active: unobtrusive footer chip only (see render)
+    // Paid/active: footer chip only while there is runway; within
+    // 3 days a heads-up banner sits at panel top (snoozable).
+    if (!level || !renewBannerVisible(sub, state.renewNotice)) return '';
+    return '<div class="tsa-banner tsa-warn">' +
+      renewText(sub, level, Date.now(), payeeLinkHtml(payee), '<b>edge</b>') +
+      renewActionsHtml() + '</div>';
   }
   function bannerHtml() {
     const p = state.payload;
@@ -2454,8 +2646,8 @@
     }
     const label = sub.status === 'trial' ? 'Free trial' : sub.active ? 'Subscription active' : 'Subscription expired';
     return '<p><b>' + esc(label) + '</b> - expires in ' + esc(subCountdown()) + '.</p>' +
-      '<p>Extend for ' + esc(price) + ': send Xanax directly to <b>' + esc(payee.name) +
-      ' [' + esc(payee.id) + ']</b> (automated within a minute, bulk OK, no trade/parcels - put the standalone word edge in the transfer note, case-insensitive; without it, no credit; already sent without it, send again with edge in the note and it will credit normally; Xanax already credited before this change stays credited).</p>' +
+      '<p>Extend for ' + esc(price) + ': send Xanax directly to <b>' + payeeLinkHtml(payee) +
+      '</b> (automated within a minute, bulk OK, no trade/parcels - put the standalone word edge in the transfer note, case-insensitive; without it, no credit; already sent without it, send again with edge in the note and it will credit normally; Xanax already credited before this change stays credited). Topping up early stacks the new days on top of the time you have left.</p>' +
       '<p style="color:#888">By Bad-R [2733604] · © Bad-R. All rights reserved.</p>';
   }
 
@@ -3389,6 +3581,10 @@
       if (refs.controls.style.display !== disp) refs.controls.style.display = disp;
     }
     if (refs.sort && refs.sort.value !== state.sort) refs.sort.value = state.sort;
+    // Warning dot shows in the minimised header while a renewal
+    // reminder level is live (CSS gates it on .tsa-min).
+    if (panel) panel.classList.toggle('tsa-renew-warn',
+      !!(state.subscription && state.subscription.active && renewLevel(state.subscription)));
     if (refs.footSub) {
       const sub = state.subscription;
       let foot = '';
@@ -3396,9 +3592,12 @@
         foot = '<button type="button" class="tsa-subchip" data-tsa="settings" title="Unlimited access - click for details">● unlimited</button>';
       } else if (sub && sub.active) {
         const days = Math.max(0, Math.ceil((Date.parse(sub.expires_at) - Date.now()) / 86400000));
+        const endingSoon = !!renewLevel(sub);
         foot = sub.status === 'trial'
           ? '<button type="button" class="tsa-subchip tsa-trial" data-tsa="settings" title="Free trial - click for details">trial · ' + days + 'd</button>'
-          : '<button type="button" class="tsa-subchip" data-tsa="settings" title="Subscription - click for details">● ' + days + 'd left</button>';
+          : '<button type="button" class="tsa-subchip' + (endingSoon ? ' tsa-trial' : '') + '" data-tsa="settings" title="' +
+            (endingSoon ? 'Subscription ending soon - click for details' : 'Subscription - click for details') +
+            '">● ' + days + 'd left</button>';
       }
       if (foot !== lastFootHtml) { lastFootHtml = foot; refs.footSub.innerHTML = foot; }
     }
@@ -3534,6 +3733,9 @@
     }
     state.payload = parseStored(await gmGet(K.payload, null), null);
     if (state.payload && !Array.isArray(state.payload.stocks)) state.payload = null;
+    state.subscription = parseStored(await gmGet(K.subscription, null), null);
+    const rn = parseStored(await gmGet(K.renewNotice, null), null);
+    if (rn && typeof rn === 'object') state.renewNotice = rn;
     render(); // instant render from cache, refresh in background
 
     if (gmMenu) {
@@ -3542,6 +3744,7 @@
       gmMenu('Market Edge: change Torn API key', () => { state.setup = 'api'; ensurePanel(); render(); });
       gmMenu('Market Edge: clear Torn API key', async () => {
         await gmSet(K.apiKey, ''); await gmSet(K.apiSkipped, ''); await gmSet(K.session, ''); await gmSet(K.uid, '');
+        state.renewNotice = null; await gmSet(K.renewNotice, '');
         state.holdings = {}; render();
       });
     }
@@ -3555,7 +3758,6 @@
       if (!document.hidden) refresh(false);
     });
 
-    state.subscription = parseStored(await gmGet(K.subscription, null), null);
     // One script for everyone: purge any pre-unification separate-access
     // value/session so author and subscribers share the same ID flow.
     if (String(await gmGet(K.version, '') || '') !== VERSION) {
